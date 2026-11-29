@@ -1,5 +1,7 @@
 name: Compilar firmware e publicar site
 
+# A cada push, o GitHub compila SECADORA/SECADORA.ino, gera o firmware.bin
+# e publica o site. Não precisa de Arduino IDE.
 on:
   push:
   workflow_dispatch:
@@ -22,7 +24,7 @@ jobs:
           arduino-cli core update-index
           arduino-cli core install esp32:esp32
           arduino-cli lib install "U8g2" "Adafruit BME280 Library" "Adafruit Unified Sensor" "OneWire" "DallasTemperature"
-          arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc --export-binaries --output-dir build SECADORA
+          arduino-cli compile --fqbn esp32:esp32:esp32c3:CDCOnBoot=cdc,PartitionScheme=huge_app --export-binaries --output-dir build SECADORA
       - name: Montar site
         run: |
           mkdir site
