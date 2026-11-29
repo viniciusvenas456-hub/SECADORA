@@ -1,0 +1,188 @@
+// adaptive.h - controle adaptativo da secadora (C++ puro, sem dependencias do Arduino)
+// Contem: psicrometria, modelo termico aprendido (RLS), controlador, tendencia de umidade e a maquina do ciclo.
+#pragma once
+#include <math.h>
+#include <stdint.h>
+
+namespace fc {
+
+inline float clampf(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// ---------- psicrometria (Magnus) ----------
+inline float pSat(float tC) { return 6.1094f * expf(17.625f * tC / (tC + 243.04f)); }          // hPa
+inline float dewPoint(float tC, float rh) {
+  if (rh < 1) rh = 1;
+  float g = logf(rh / 100.0f) + 17.625f * tC / (243.04f + tC);
+  return 243.04f * g / (17.625f - g);
+}
+inline float absHum(float tC, float rh) { return 216.7f * (pSat(tC) * rh / 100.0f) / (273.15f + tC); }  // g/m3
+
+// ---------- modelo termico aprendido ----------
+// dT(passo de 15 s) = -th1*(T-Tref) + th2*u      u = potencia media do passo (0..1)
+// th1 = dt/tau (perda), th2 = ganho de aquecimento por passo. Tres estimadores recursivos simples,
+// cada um so aprende quando a situacao isola o parametro (muito mais robusto que um ajuste conjunto):
+//  - resfriando (u=0): inclinacao da queda da th1 (constante de tempo)
+//  - aquecendo forte (u>0.6): th2 (potencia do aquecedor)
+//  - temperatura estavel por 10 min: potencia de equilibrio fixa a razao th1/th2 (perda no patamar)
+struct ThermalModel {
+  static constexpr float kDt = 15.0f;
+  float th1 = 0.0165f, th2 = 0.9f;
+  uint16_t nHeat = 0, nCool = 0, nSteady = 0;
+  // estado interno da observacao
+  bool have = false;
+  float Tprev = 0;
+  int wn = 0;
+  float wT0 = 0, wU = 0, wTsum = 0;
+
+  uint16_t n() const { return nHeat + nCool + 4 * nSteady; }
+
+  void observe(float T, float Tref, float u) {      // chamar a cada kDt segundos
+    if (!have) { have = true; Tprev = T; wn = 0; return; }
+    float dT = T - Tprev, Tdiff = Tprev - Tref;
+    Tprev = T;
+    if (u > 0.6f) {
+      float inst = (dT + th1 * Tdiff) / u;
+      if (inst > 0.02f && inst < 4.0f) { th2 += 0.05f * (inst - th2); if (nHeat < 65000) nHeat++; }
+    } else if (u < 0.02f && Tdiff > 4.0f) {
+      float inst = -dT / Tdiff;
+      if (inst > 0.001f && inst < 0.2f) {
+        float velho = th1;
+        th1 += 0.03f * (inst - th1);
+        if (nSteady > 0) th2 *= th1 / velho;          // ja conhecemos o equilibrio: mantem o ganho K coerente
+        if (nCool < 65000) nCool++;
+      }
+    }
+    // janela de 10 min para o equilibrio
+    if (wn == 0) { wT0 = T; wU = 0; wTsum = 0; }
+    wU += u; wTsum += T; wn++;
+    if (wn >= 40) {
+      float Tm = wTsum / wn, um = wU / wn, d = T - wT0;
+      if (fabsf(d) < 0.4f && um > 0.05f && Tm - Tref > 5.0f) {
+        if (nCool >= 10) th2 += 0.3f * (th1 * (Tm - Tref) / um - th2);   // th1 ja foi medido no resfriamento: ajusta a potencia
+        else th1 += 0.3f * (th2 * um / (Tm - Tref) - th1);               // senao ajusta a perda
+        if (nSteady < 16000) nSteady++;
+      }
+      wn = 0;
+    }
+    th1 = clampf(th1, 0.002f, 0.12f);
+    th2 = clampf(th2, 0.02f, 4.0f);
+  }
+  float a() const { return th1 / kDt; }              // 1/s
+  float b() const { return th2 / kDt; }              // C/s a plena potencia
+  float tau() const { return kDt / th1; }            // s
+  float gain() const { return th2 / th1; }           // C acima do ambiente a plena potencia
+  float confidence() const { return clampf(n() / 80.0f, 0.0f, 1.0f); }
+  void reset() { *this = ThermalModel(); }
+};
+
+// ---------- controlador: inversao do modelo + integral ----------
+struct Controller {
+  float integ = 0;
+  void reset() { integ = 0; }
+  float step(float sp, float T, float Tref, float dt, const ThermalModel& m) {
+    float a = m.a(), b = m.b();
+    float tauc = clampf(m.tau() * 0.45f, 150.0f, 600.0f);
+    float err = sp - T;
+    float uff = (err / tauc + a * (T - Tref)) / b;     // potencia que faz o modelo seguir o alvo
+    if (fabsf(err) < 4.0f && uff > 0.0f && uff < 1.0f) integ += 0.0005f * err * dt;
+    if (err < -1.0f) integ *= 0.9f;
+    integ = clampf(integ, -0.3f, 0.3f);
+    return clampf(uff + integ, 0.0f, 1.0f);
+  }
+};
+
+// ---------- tendencia da umidade absoluta ----------
+struct HumTrend {
+  static const int N = 48;
+  float v[N];
+  int n = 0, head = 0;
+  void clear() { n = 0; head = 0; }
+  void add(float x) { v[head] = x; head = (head + 1) % N; if (n < N) n++; }     // 1 amostra por minuto
+  float at(int back) const { return v[(head - 1 - back + 2 * N) % N]; }
+  float avg3(int back) const { return (at(back) + at(back + 1) + at(back + 2)) / 3.0f; }
+  // inclinacao em g/m3 por minuto na janela de 'min' minutos; NAN se faltam dados
+  float slope(int min) const {
+    if (n < min + 3) return NAN;
+    return (avg3(0) - avg3(min)) / (float)min;
+  }
+};
+
+// ---------- ciclo de secagem ----------
+enum Phase : uint8_t { PH_IDLE = 0, PH_HEAT = 1, PH_HOLD = 2, PH_COOL = 3, PH_DONE = 4 };
+enum EndReason : uint8_t { END_TIME = 0, END_HUMIDITY = 1, END_STOPPED = 2 };
+
+struct CycleCfg { float target; int rampMin, holdMin, coolMin; };
+
+struct Cycle {
+  Phase ph = PH_IDLE;
+  bool paused = false, stall = false, earlyEnd = false, extended = false;
+  CycleCfg cfg{0, 0, 0, 0};
+  float tRef = 25, offset = 0;
+  float heatSec = 0, holdSec = 0, coolSec = 0, totalSec = 0, holdExtra = 0, stableSec = 0, tMax = 0;
+
+  void start(const CycleCfg& c, float T) {
+    *this = Cycle();
+    cfg = c; tRef = T; ph = PH_HEAT; tMax = T;
+  }
+  void stop() { ph = PH_IDLE; paused = false; }
+  bool running() const { return ph == PH_HEAT || ph == PH_HOLD || ph == PH_COOL; }
+  float target() const { return cfg.target + offset; }
+
+  float setpoint() const {
+    switch (ph) {
+      case PH_HEAT: {
+        float r = cfg.rampMin * 60.0f;
+        float f = r > 0 ? clampf(heatSec / r, 0.0f, 1.0f) : 1.0f;
+        return tRef + (target() - tRef) * f;
+      }
+      case PH_HOLD: return target();
+      default: return 0;
+    }
+  }
+
+  // avanca o relogio do ciclo. O tempo do patamar so conta depois que a camara chegou na temperatura.
+  void tick(float dt, float T, bool humOk, float rh, float ahSlope) {
+    if (!running() || paused) return;
+    totalSec += dt;
+    if (T > tMax) tMax = T;
+    if (ph == PH_HEAT) {
+      heatSec += dt;
+      if (T >= target() - 1.5f) { ph = PH_HOLD; stableSec = 0; }
+      else if (heatSec > 9000.0f) stall = true;                 // 2h30 sem chegar: algo errado
+    } else if (ph == PH_HOLD) {
+      holdSec += dt;
+      float planned = cfg.holdMin * 60.0f + holdExtra;
+      bool stable = humOk && !isnan(ahSlope) && fabsf(ahSlope) < 0.01f && rh < 30.0f;
+      stableSec = stable ? stableSec + dt : 0;
+      if (humOk && stableSec >= 900.0f && holdSec >= 0.5f * cfg.holdMin * 60.0f) {
+        earlyEnd = true; ph = PH_COOL; return;                  // umidade parou de cair: filamento seco
+      }
+      if (holdSec >= planned) {
+        bool aindaSeca = humOk && !isnan(ahSlope) && ahSlope < -0.01f && rh > 30.0f;
+        if (aindaSeca && holdExtra < 3600.0f) { holdExtra += 600.0f; extended = true; }
+        else ph = PH_COOL;
+      }
+    } else if (ph == PH_COOL) {
+      coolSec += dt;
+      if (coolSec >= cfg.coolMin * 60.0f || (coolSec > 120.0f && T <= tRef + 3.0f)) ph = PH_DONE;
+    }
+  }
+
+  float plannedTotalSec() const { return (cfg.rampMin + cfg.holdMin + cfg.coolMin) * 60.0f + holdExtra; }
+
+  // tempo restante estimado (s); usa o modelo para estimar quanto falta aquecer
+  float etaSec(float T, const ThermalModel& m) const {
+    float cool = cfg.coolMin * 60.0f;
+    if (ph == PH_COOL) return fmaxf(0, cool - coolSec);
+    float hold = fmaxf(0, cfg.holdMin * 60.0f + holdExtra - holdSec);
+    if (ph == PH_HOLD) return hold + cool;
+    if (ph != PH_HEAT) return 0;
+    float tss = tRef + m.gain();
+    float heat;
+    if (tss > target() + 2.0f && T < target() - 1.5f) heat = logf((tss - T) / (tss - target() + 1.5f)) / m.a() * 1.15f;
+    else heat = 7200.0f;
+    return clampf(heat, 0, 14400.0f) + hold + cool;
+  }
+};
+
+}  // namespace fc
