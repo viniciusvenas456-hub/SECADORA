@@ -1,11 +1,19 @@
+// Filament Care C3 v1.2.0 - secadora de filamento com controle adaptativo e painel web
+// Arquivos da pasta: SECADORA.ino (este), adaptive.h (controle adaptativo), ui.h (painel web)
 #include <esp_system.h>
+#include <stdarg.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 #include <Preferences.h>
 #include <Wire.h>
 #include <U8g2lib.h>
 #include <Adafruit_BME280.h>
+#include "adaptive.h"
+#include "ui.h"
 
+#define FW_VERSION   "1.2.0"
 #define ONE_WIRE_BUS 3
 #define PIN_HEATER   2
 #define PIN_FAN      7
@@ -16,100 +24,72 @@ U8G2_SSD1306_72X40_ER_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE, 6, 5);
 
 Adafruit_BME280 bme;
 WebServer server(80);
-Preferences prefs;
+Preferences prefs;      // namespace "wifi"
+Preferences pai;        // namespace "ai"
 
 struct PerfilSecagem {
-  String nome;
+  const char* nome;
   float tempAlvo;
   int tempoRampaMin;
   int tempoPatamarMin;
   int tempoCoolMin;
 };
 
-PerfilSecagem perfis[] = {
+#define NPERFIS 7
+PerfilSecagem perfis[NPERFIS] = {
   {"Parado", 0.0, 0, 0, 0},
   {"PLA",    50.0, 15, 240, 15},
   {"PETG",   65.0, 20, 360, 20},
   {"ASA",    80.0, 25, 360, 25},
-  {"ABS",    80.0, 25, 360, 25}
+  {"ABS",    80.0, 25, 360, 25},
+  {"TPU",    50.0, 15, 240, 15},
+  {"Nylon",  70.0, 20, 480, 20}
 };
 
 int perfilAtual = 0;
-unsigned long inicioCicloMs = 0;
-float tempInicialCiclo = 25.0;
 float setpointAtual = 0.0;
-String faseAtual = "Aguardando";
 
-float t1 = 0, t2 = 0, tAmb = 0, umid = 0;
-int pwmHeater = 0, pwmFan = 0;
+float t1 = 0, t2 = 0, umid = 0, tHum = 0;
 String statusWifiMsg = "Sem rede";
 bool oledOk = false;
-bool bmeOk = false;
+int humSrc = 0;                 // 0 = sem sensor, 1 = BME280, 2 = AHT20
+bool humOk = false;
+unsigned long ultimoHumOk = 0;
 int dsCount = 0;
 volatile int ultimoMotivo = 0;
 unsigned long ultimaBuscaDs = 0;
-bool dsOk[2] = {false, false};
 unsigned long ultimoT1Ok = 0, ultimoT2Ok = 0;
 bool falhaSensor = false;
 unsigned long ultimoIpSerial = 0, ultimaTentativaWifi = 0;
+const char* resetMotivo = "?";
 
-const char INDEX_HTML[] PROGMEM = R"rawliteral(
-<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Filament Care C3</title>
-<style>
-:root{--bg:#0b1220;--p:#132034;--p2:#1b2b43;--t:#edf4fc;--m:#a7b7cc;--a:#59d6a4;--w:#f59e0b;--d:#ef4444;--line:#2b3d55}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font-family:system-ui,sans-serif;padding:20px}
-.wrap{max-width:900px;margin:auto}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:16px 0}
-.card{background:var(--p);border:1px solid var(--line);border-radius:16px;padding:18px}
-.val{font-size:32px;font-weight:800;margin:6px 0;color:var(--a)}.muted{color:var(--m);font-size:13px}
-.btns{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:10px;margin-top:12px}
-button{padding:14px;border-radius:12px;border:1px solid var(--line);background:var(--p2);color:var(--t);font-weight:700;cursor:pointer;font-size:15px}
-button:hover{border-color:var(--a)}button.stop{background:#3b161c;border-color:var(--d);color:#fca5a5}
-.bar{height:10px;background:#0b1525;border-radius:99px;overflow:hidden;margin-top:10px}.fill{height:100%;background:var(--a);width:0%;transition:.4s}
-</style></head><body><div class="wrap">
-<h2>Filament Care C3</h2>
-<div class="card">
-  <div style="display:flex;justify-content:space-between;align-items:center">
-    <div><span class="muted">STATUS DO CICLO</span><h3 style="margin:4px 0" id="fase">Carregando...</h3></div>
-    <div style="text-align:right"><span class="muted">ALVO ATUAL</span><h3 style="margin:4px 0;color:var(--w)" id="sp">-- °C</h3></div>
-  </div>
-  <div class="bar"><div class="fill" id="prog"></div></div>
-  <div class="muted" style="margin-top:8px" id="tempo">Tempo decorrido: 0 min</div>
-</div>
-<div class="grid">
-  <div class="card"><div class="muted">CÂMARA</div><div class="val" id="t1">-- °C</div></div>
-  <div class="card"><div class="muted">AQUECEDOR</div><div class="val" id="t2">-- °C</div></div>
-  <div class="card"><div class="muted">UMIDADE</div><div class="val" id="hum">-- %</div></div>
-  <div class="card"><div class="muted">POTÊNCIA / FAN</div><div class="val" id="pwr">--% / --%</div></div>
-</div>
-<div class="card">
-  <h3 style="margin-top:0">Iniciar Rampa</h3>
-  <div class="btns">
-    <button onclick="setP(1)">PLA<br><span class="muted">50°C · 4h30</span></button>
-    <button onclick="setP(2)">PETG<br><span class="muted">65°C · 6h40</span></button>
-    <button onclick="setP(3)">ASA<br><span class="muted">80°C · 6h50</span></button>
-    <button onclick="setP(4)">ABS<br><span class="muted">80°C · 6h50</span></button>
-    <button class="stop" onclick="setP(0)">PARAR</button>
-  </div>
-</div></div>
-<script>
-function setP(id){fetch('/set?p='+id).then(()=>atualizar())}
-function atualizar(){
-  fetch('/status').then(r=>r.json()).then(d=>{
-    document.getElementById('t1').innerText=d.t1.toFixed(1)+' °C';
-    document.getElementById('t2').innerText=d.t2.toFixed(1)+' °C';
-    document.getElementById('hum').innerText=d.hum.toFixed(1)+' %';
-    document.getElementById('fase').innerText=d.perfil+' — '+d.fase;
-    document.getElementById('sp').innerText=d.sp.toFixed(1)+' °C';
-    document.getElementById('pwr').innerText=Math.round(d.heater/2.55)+'% / '+Math.round(d.fan/2.55)+'%';
-    document.getElementById('tempo').innerText='Decorrido: '+d.minDecorridos+' min / Total: '+d.minTotal+' min';
-    let pct=d.minTotal>0?Math.min(100,(d.minDecorridos/d.minTotal)*100):0;
-    document.getElementById('prog').style.width=pct+'%';
-  });
-}
-setInterval(atualizar,2000);atualizar();
-</script></body></html>
-)rawliteral";
+// ---- controle adaptativo ----
+fc::ThermalModel model;
+fc::Controller ctl;
+fc::Cycle cyc;
+fc::HumTrend htr;
+bool aiOn = true;
+float uCmd = 0;                 // potencia pedida ao aquecedor (0..1)
+int fanPct = 0;
+bool cutAtivo = false;
+uint16_t ciclosAprendidos = 0;
+float ambSalvo = 25.0f;
+
+// ---- historico do grafico (1 ponto a cada 40 s = 8 h) ----
+#define HN 720
+int16_t hT[HN], hS[HN], hH[HN];
+int hCount = 0, hHead = 0;
+
+// ---- eventos / notificacoes ----
+struct Evento { uint32_t sec; uint8_t lvl; char msg[64]; };
+Evento evs[10];
+int evCount = 0, evHead = 0;
+
+// ---- WhatsApp (CallMeBot) ----
+char waPhone[24] = "", waKey[24] = "";
+char waMsg[200];
+volatile bool waPending = false;
+
 
 bool parseIP(const String &str, IPAddress &ipOut) {
   String s = str;
@@ -135,6 +115,8 @@ void conectarWifiSalvo() {
   String snStr = prefs.getString("sn", "255.255.255.0");
   String dnsStr = prefs.getString("dns", "8.8.8.8");
   prefs.end();
+  digitalWrite(PIN_HEATER, LOW);   // enquanto conecta (pode demorar) o aquecedor fica desligado
+  uCmd = 0;
 
   if (ssid.length() == 0) {
     statusWifiMsg = "Sem SSID";
@@ -322,14 +304,148 @@ bool owReadTemp(const uint8_t* rom, float& t) {
   return true;
 }
 
+
+// ===== eventos, WhatsApp, persistencia =====
+String urlEnc(const char* s) {
+  String o; char b[4];
+  for (; *s; s++) {
+    uint8_t c = (uint8_t)*s;
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') o += (char)c;
+    else { snprintf(b, sizeof(b), "%%%02X", c); o += b; }
+  }
+  return o;
+}
+
+void waEnviar(const char* msg) {
+  if (!waPhone[0] || !waKey[0] || waPending) return;
+  snprintf(waMsg, sizeof(waMsg), "Filament Care: %s", msg);
+  waPending = true;
+}
+
+void waTask(void*) {
+  for (;;) {
+    if (waPending) {
+      if (WiFi.status() == WL_CONNECTED) {
+        WiFiClientSecure cli;
+        cli.setInsecure();
+        HTTPClient http;
+        String url = "https://api.callmebot.com/whatsapp.php?phone=" + urlEnc(waPhone) + "&text=" + urlEnc(waMsg) + "&apikey=" + urlEnc(waKey);
+        http.setTimeout(8000);
+        if (http.begin(cli, url)) {
+          int c = http.GET();
+          Serial.printf("WA http %d\n", c);
+          http.end();
+        }
+      }
+      waPending = false;
+    }
+    vTaskDelay(500 / portTICK_PERIOD_MS);
+  }
+}
+
+void addEv(int lvl, bool wa, const char* fmt, ...) {
+  Evento& e = evs[evHead];
+  va_list ap; va_start(ap, fmt);
+  vsnprintf(e.msg, sizeof(e.msg), fmt, ap);
+  va_end(ap);
+  for (char* p = e.msg; *p; p++) if (*p == '"' || *p == '\\') *p = '\'';
+  e.sec = millis() / 1000UL; e.lvl = lvl;
+  evHead = (evHead + 1) % 10;
+  if (evCount < 10) evCount++;
+  Serial.printf("EV%d: %s\n", lvl, e.msg);
+  if (wa) waEnviar(e.msg);
+}
+
+struct LogE { uint8_t perfil, motivo; uint16_t min; int16_t tmax10; };
+
+void salvarModelo() {
+  pai.begin("ai", false);
+  pai.putFloat("th1", model.th1); pai.putFloat("th2", model.th2);
+  pai.putUShort("nH", model.nHeat); pai.putUShort("nC", model.nCool); pai.putUShort("nS", model.nSteady);
+  pai.putUShort("cyc", ciclosAprendidos); pai.putFloat("amb", ambSalvo); pai.putBool("on", aiOn);
+  pai.end();
+}
+
+void carregarPrefs() {
+  pai.begin("ai", true);
+  float a = pai.getFloat("th1", 0), b = pai.getFloat("th2", 0);
+  if (a > 0.001f && a < 0.2f && b > 0.01f && b < 5.0f) {
+    model.th1 = a; model.th2 = b;
+    model.nHeat = pai.getUShort("nH", 0); model.nCool = pai.getUShort("nC", 0); model.nSteady = pai.getUShort("nS", 0);
+  }
+  ciclosAprendidos = pai.getUShort("cyc", 0);
+  ambSalvo = pai.getFloat("amb", 25.0f);
+  aiOn = pai.getBool("on", true);
+  pai.end();
+  pai.begin("wa", true);
+  String p = pai.getString("phone", ""), k = pai.getString("key", "");
+  pai.end();
+  strlcpy(waPhone, p.c_str(), sizeof(waPhone));
+  strlcpy(waKey, k.c_str(), sizeof(waKey));
+}
+
+void registrarCiclo(uint8_t motivo) {
+  LogE l[8];
+  pai.begin("hist", false);
+  size_t n = pai.getBytes("log", l, sizeof(l));
+  int cnt = n / sizeof(LogE);
+  for (int i = (cnt < 8 ? cnt : 7); i > 0; i--) l[i] = l[i - 1];
+  l[0].perfil = perfilAtual; l[0].motivo = motivo; l[0].min = (uint16_t)(cyc.totalSec / 60.0f); l[0].tmax10 = (int16_t)(cyc.tMax * 10);
+  if (cnt < 8) cnt++;
+  pai.putBytes("log", l, cnt * sizeof(LogE));
+  pai.end();
+}
+
+// ===== sensores de umidade: BME280 (Adafruit) ou AHT20 (driver proprio) =====
+unsigned long ahtTrig = 0; bool ahtPend = false;
+
+bool ahtInit() {
+  delay(40);
+  Wire.beginTransmission(0x38); Wire.write(0xBE); Wire.write(0x08); Wire.write(0x00);
+  bool ok = (Wire.endTransmission() == 0);
+  delay(20);
+  return ok;
+}
+
+void detectarUmidade() {
+  if (bme.begin(0x76) || bme.begin(0x77)) { humSrc = 1; ultimoHumOk = millis(); addEv(1, false, "Sensor de umidade BME280 detectado"); return; }
+  Wire.beginTransmission(0x38);
+  if (Wire.endTransmission() == 0 && ahtInit()) { humSrc = 2; ahtPend = false; ultimoHumOk = millis(); addEv(1, false, "Sensor de umidade AHT20 detectado"); }
+}
+
+void lerUmidade() {
+  unsigned long ag = millis();
+  if (humSrc == 1) {
+    float h = bme.readHumidity(), t = bme.readTemperature();
+    if (!isnan(h) && !isnan(t) && h >= 0 && h <= 100) { umid = h; tHum = t; ultimoHumOk = ag; }
+  } else if (humSrc == 2) {
+    if (!ahtPend) {
+      Wire.beginTransmission(0x38); Wire.write(0xAC); Wire.write(0x33); Wire.write(0x00);
+      if (Wire.endTransmission() == 0) { ahtPend = true; ahtTrig = ag; }
+    } else if (ag - ahtTrig >= 90) {
+      ahtPend = false;
+      if (Wire.requestFrom(0x38, 7) == 7) {
+        uint8_t d[7];
+        for (int i = 0; i < 7; i++) d[i] = Wire.read();
+        if (!(d[0] & 0x80)) {
+          uint32_t rh = ((uint32_t)d[1] << 12) | ((uint32_t)d[2] << 4) | (d[3] >> 4);
+          uint32_t rt = ((uint32_t)(d[3] & 0x0F) << 16) | ((uint32_t)d[4] << 8) | d[5];
+          float h = rh * 100.0f / 1048576.0f, t = rt * 200.0f / 1048576.0f - 50.0f;
+          if (h >= 0 && h <= 100 && t > -40 && t < 120) { umid = h; tHum = t; ultimoHumOk = ag; }
+        }
+      }
+    }
+  }
+  humOk = (humSrc != 0) && (ag - ultimoHumOk < 15000UL);
+  if (humSrc != 0 && ag - ultimoHumOk > 60000UL) { humSrc = 0; humOk = false; addEv(2, false, "Sensor de umidade parou de responder"); }
+}
+
 void lerSensores() {
   unsigned long agora = millis();
-  if (bmeOk) {
-    float h = bme.readHumidity();
-    float t = bme.readTemperature();
-    if (!isnan(h)) umid = h;
-    if (!isnan(t)) tAmb = t;
-  }
+  static unsigned long ultimaBuscaUmid = 0;
+  if (humSrc == 0) {
+    if (agora - ultimaBuscaUmid > 10000UL) { ultimaBuscaUmid = agora; detectarUmidade(); }
+  } else lerUmidade();
   if (dsCount == 0) {
     // sem sensor: tenta achar de novo a cada 5 s
     if (agora - ultimaBuscaDs > 5000UL) { ultimaBuscaDs = agora; owInitPin(); dsCount = owScan(); }
@@ -347,63 +463,151 @@ void lerSensores() {
   if (agora - ultimoT1Ok > 15000UL) dsCount = 0;   // perdeu os sensores: volta a procurar
 }
 
-void processarRampaEControle() {
-  if (perfilAtual == 0) {
-    setpointAtual = 0;
-    faseAtual = "Parado";
-    pwmHeater = 0;
-    pwmFan = (t1 > 38.0) ? 160 : 0;
-    analogWrite(PIN_HEATER, pwmHeater);
-    analogWrite(PIN_FAN, pwmFan);
-    return;
+// ===== ciclo e controle =====
+float tRefAmbiente() { return cyc.ph != fc::PH_IDLE ? cyc.tRef : ambSalvo; }
+
+bool iniciarCiclo(int id, const char** erro) {
+  if (id < 1 || id >= NPERFIS) { *erro = "Perfil inválido"; return false; }
+  if (falhaSensor || dsCount < 2) { *erro = "Sensores com falha: não é seguro aquecer"; return false; }
+  PerfilSecagem& p = perfis[id];
+  perfilAtual = id;
+  float ref = t1;
+  if (t1 > 35.0f) ref = ambSalvo;            // camara ainda quente: usa o ambiente guardado
+  else if (fabsf(ref - ambSalvo) > 1.0f) { ambSalvo = ref; salvarModelo(); }
+  fc::CycleCfg cfg{p.tempAlvo, p.tempoRampaMin, p.tempoPatamarMin, p.tempoCoolMin};
+  cyc.start(cfg, ref);
+  cyc.tMax = t1;
+  model.have = false; ctl.reset(); htr.clear();
+  hCount = 0; hHead = 0;
+  addEv(1, false, "Ciclo iniciado: %s %.0f°C", p.nome, p.tempAlvo);
+  return true;
+}
+
+void pararCiclo() {
+  if (cyc.running()) {
+    if (cyc.totalSec > 300) registrarCiclo(fc::END_STOPPED);
+    addEv(0, false, "Secagem parada manualmente");
+  }
+  cyc.stop();
+  perfilAtual = 0;
+  uCmd = 0; ctl.reset();
+  salvarModelo();
+}
+
+void aplicarAquecedor() {   // proporcional ao tempo (janela de 2 s): serve para SSR DC e AC
+  static unsigned long w = 0;
+  unsigned long m = millis();
+  if (m - w >= 2000UL) w = m;
+  bool on = !cutAtivo && !falhaSensor && uCmd >= 0.03f && (m - w) < (unsigned long)(uCmd * 2000.0f);
+  digitalWrite(PIN_HEATER, on ? HIGH : LOW);
+}
+
+float rhHist[11]; int rhN = 0;
+float tTrend = 0;
+
+void controleTick() {
+  using namespace fc;
+  unsigned long m = millis();
+  static unsigned long ult = 0;
+  float dt = ult ? (m - ult) / 1000.0f : 1.5f;
+  ult = m;
+  if (dt > 10) dt = 10;
+
+  // --- segurança (sempre) ---
+  bool corte = (t1 > 92.0f || t2 > 105.0f);
+  if (corte && !cutAtivo) addEv(3, true, "Corte de segurança: temperatura alta (%.0f/%.0f°C)", t1, t2);
+  cutAtivo = corte;
+  static bool falhaAnt = false;
+  if (falhaSensor && !falhaAnt) addEv(3, cyc.running(), "Falha em sensor de temperatura: aquecedor desligado");
+  if (!falhaSensor && falhaAnt) addEv(1, false, "Sensores de temperatura normalizados");
+  falhaAnt = falhaSensor;
+
+  // --- relógio do ciclo ---
+  float slope = htr.slope(30);
+  if (cyc.running() && !falhaSensor) {
+    Phase antes = cyc.ph; float extraAntes = cyc.holdExtra; bool stallAntes = cyc.stall;
+    cyc.tick(dt, t1, humOk, umid, slope);
+    if (antes == PH_HEAT && cyc.ph == PH_HOLD) addEv(0, false, "Atingiu %.0f°C: patamar iniciado", cyc.target());
+    if (cyc.holdExtra > extraAntes) addEv(2, false, "Umidade ainda alta: patamar estendido +10 min");
+    if (cyc.stall && !stallAntes) addEv(2, true, "Não atinge a temperatura em 2h30: verifique aquecedor");
+    if (antes == PH_HOLD && cyc.ph == PH_COOL) addEv(0, false, cyc.earlyEnd ? "Umidade estável: secagem concluída antes do tempo" : "Patamar concluído: resfriando");
+    if (cyc.ph == PH_DONE) {
+      addEv(1, true, "Secagem concluída! %s em %d h %02d min", perfis[perfilAtual].nome, (int)(cyc.totalSec / 3600), ((int)(cyc.totalSec / 60)) % 60);
+      registrarCiclo(cyc.earlyEnd ? END_HUMIDITY : END_TIME);
+      if (ciclosAprendidos < 60000) ciclosAprendidos++;
+      salvarModelo();
+    }
+    static int quartoAnt = 0;
+    float tot = cyc.totalSec + cyc.etaSec(t1, model);
+    int quarto = (int)(4.0f * cyc.totalSec / (tot > 1 ? tot : 1));
+    if (cyc.totalSec < 120) quartoAnt = 0;
+    if (quarto > quartoAnt && quarto < 4 && quarto > 0) { addEv(0, false, "Progresso: %d%%", quarto * 25); quartoAnt = quarto; }
   }
 
-  PerfilSecagem p = perfis[perfilAtual];
-  float decorridoMin = (millis() - inicioCicloMs) / 60000.0f;
-  int totalMin = p.tempoRampaMin + p.tempoPatamarMin + p.tempoCoolMin;
-
-  if (falhaSensor) {
-    faseAtual = "FALHA SENSOR";
-    setpointAtual = 0;
-    pwmHeater = 0;
-    pwmFan = 255;
-    analogWrite(PIN_HEATER, 0);
-    analogWrite(PIN_FAN, pwmFan);
-    return;
-  }
-
-  if (decorridoMin < p.tempoRampaMin) {
-    faseAtual = "1. Rampa";
-    float progresso = decorridoMin / (float)p.tempoRampaMin;
-    setpointAtual = tempInicialCiclo + (p.tempAlvo - tempInicialCiclo) * progresso;
-    pwmFan = 200;
-  } else if (decorridoMin < (p.tempoRampaMin + p.tempoPatamarMin)) {
-    faseAtual = "2. Patamar";
-    setpointAtual = p.tempAlvo;
-    pwmFan = 255;
-  } else if (decorridoMin < totalMin) {
-    faseAtual = "3. Resfriando";
-    setpointAtual = 0;
-    pwmHeater = 0;
-    pwmFan = 255;
-    analogWrite(PIN_HEATER, 0);
-    analogWrite(PIN_FAN, pwmFan);
-    return;
+  // --- potência do aquecedor ---
+  bool ativo = cyc.running() && !cyc.paused && cyc.ph != PH_COOL && !falhaSensor && !cutAtivo;
+  if (ativo) {
+    setpointAtual = cyc.setpoint();
+    float u;
+    if (aiOn) u = ctl.step(setpointAtual, t1, cyc.tRef, dt, model);
+    else { float e = setpointAtual - t1; u = (e <= 0) ? 0 : constrain(e * 45.0f, 40.0f, 255.0f) / 255.0f; }
+    if (t2 > 95.0f) u = 0;                       // limite suave do elemento antes do corte duro
+    uCmd = u;
   } else {
-    perfilAtual = 0;
-    return;
+    uCmd = 0; setpointAtual = 0;
+    if (!cyc.running()) ctl.reset();
   }
 
-  if (t2 > 105.0 || t1 > 92.0) {
-    pwmHeater = 0;
-    pwmFan = 255;
-  } else {
-    float erro = setpointAtual - t1;
-    pwmHeater = (erro <= 0) ? 0 : constrain((int)(erro * 45.0), 40, 255);
-  }
+  // --- ventoinha ---
+  int fan;
+  if (falhaSensor || cutAtivo) fan = 255;
+  else if (!cyc.running()) fan = (t1 > 38.0f) ? 160 : 0;
+  else if (cyc.paused) fan = 200;
+  else if (cyc.ph == PH_HEAT) fan = 200;
+  else fan = 255;
+  fanPct = (int)(fan / 2.55f + 0.5f);
+  analogWrite(PIN_FAN, fan);
 
-  analogWrite(PIN_HEATER, pwmHeater);
-  analogWrite(PIN_FAN, pwmFan);
+  // --- aprendizado do modelo (a cada 15 s) ---
+  static float uAcc = 0, tAcc = 0;
+  if (cyc.running() && !cyc.paused && !falhaSensor) {
+    uAcc += uCmd * dt; tAcc += dt;
+    if (tAcc >= ThermalModel::kDt) { model.observe(t1, cyc.tRef, uAcc / tAcc); uAcc = 0; tAcc = 0; }
+  } else { uAcc = 0; tAcc = 0; model.have = false; }
+
+  // --- histórico do gráfico (30 s) e tendências (60 s) ---
+  static unsigned long uh = 0, um = 0, ud = 0, uSalva = 0;
+  if (cyc.running() && m - uh >= 40000UL) {
+    uh = m;
+    hT[hHead] = (int16_t)(t1 * 10); hS[hHead] = (int16_t)(setpointAtual * 10); hH[hHead] = humOk ? (int16_t)(umid * 10) : -1;
+    hHead = (hHead + 1) % HN; if (hCount < HN) hCount++;
+  }
+  if (m - ud >= 30000UL) { ud = m; static float tOld = 0; tTrend = tTrend * 0.5f + ((t1 - tOld) * 2.0f) * 0.5f; tOld = t1; }
+  if (m - um >= 60000UL) {
+    um = m;
+    if (humOk) {
+      if (cyc.running()) htr.add(absHum(tHum, umid));
+      for (int i = 10; i > 0; i--) rhHist[i] = rhHist[i - 1];
+      rhHist[0] = umid; if (rhN < 11) rhN++;
+    } else { rhN = 0; htr.clear(); }
+    // aquecedor sem efeito / tampa aberta
+    static float refT = 0, tMin = 0; static float noHeat = 0; static bool noHeatEv = false, tampaEv = false;
+    if (cyc.running() && !cyc.paused && uCmd > 0.8f) {
+      if (noHeat == 0) refT = t1;
+      noHeat += 60;
+      if (noHeat >= 600) {
+        if (t1 - refT < 0.5f && !noHeatEv) { noHeatEv = true; addEv(3, true, "Aquecedor sem efeito: verifique rele, resistencia e ligacao"); }
+        noHeat = 0;
+      }
+    } else noHeat = 0;
+    if (!cyc.running()) { noHeatEv = false; tampaEv = false; }
+    if (cyc.ph == PH_HOLD && !cyc.paused) {
+      if (tMin - t1 > 5.0f && !tampaEv) { tampaEv = true; addEv(2, false, "Queda brusca de temperatura: tampa aberta?"); }
+      if (t1 > cyc.target() - 2) tampaEv = false;
+    }
+    tMin = t1;
+  }
+  if (cyc.running() && m - uSalva >= 600000UL) { uSalva = m; salvarModelo(); }
 }
 
 void verificarComandosSerial() {
@@ -476,33 +680,184 @@ void manutencaoWifi() {
   }
 }
 
+
+// ===== OLED =====
 void atualizarOLED() {
   if (!oledOk) return;
-
+  static const char* fn[] = {"Parado", "Aquec", "Patamar", "Resfr", "Pronto"};
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_5x8_tr);
-
-  // Linha 1 - IP ou status
-  if (WiFi.status() == WL_CONNECTED) {
-    u8g2.drawStr(0, 8, WiFi.localIP().toString().c_str());
-  } else {
-    u8g2.drawStr(0, 8, statusWifiMsg.c_str());
-  }
-
-  // Linha 2
+  if (WiFi.status() == WL_CONNECTED) u8g2.drawStr(0, 8, WiFi.localIP().toString().c_str());
+  else u8g2.drawStr(0, 8, statusWifiMsg.c_str());
   char buf[32];
-  snprintf(buf, sizeof(buf), "Cam:%.1f Alvo:%.0f", t1, setpointAtual);
+  snprintf(buf, sizeof(buf), "C:%.1f A:%.0f", t1, setpointAtual);
   u8g2.drawStr(0, 18, buf);
-
-  // Linha 3
-  snprintf(buf, sizeof(buf), "PTC:%.1f U:%.0f%%", t2, umid);
+  if (humOk) snprintf(buf, sizeof(buf), "P:%.0f U:%.0f%% %d%%", t2, umid, (int)(uCmd * 100));
+  else snprintf(buf, sizeof(buf), "P:%.0f Pot:%d%%", t2, (int)(uCmd * 100));
   u8g2.drawStr(0, 28, buf);
-
-  // Linha 4
-  String linha = perfis[perfilAtual].nome + " " + faseAtual;
-  u8g2.drawStr(0, 38, linha.c_str());
-
+  if (falhaSensor) snprintf(buf, sizeof(buf), "FALHA SENSOR");
+  else snprintf(buf, sizeof(buf), "%s %s", perfis[perfilAtual].nome, cyc.paused ? "Pausa" : fn[cyc.ph]);
+  u8g2.drawStr(0, 38, buf);
   u8g2.sendBuffer();
+}
+
+// ===== servidor web =====
+struct JB {
+  char* b; size_t n; size_t len;
+  JB(char* buf, size_t sz) : b(buf), n(sz), len(0) { b[0] = 0; }
+  void p(const char* f, ...) {
+    va_list a; va_start(a, f);
+    int r = vsnprintf(b + len, n - len, f, a);
+    va_end(a);
+    if (r > 0) { len += r; if (len > n - 1) len = n - 1; }
+  }
+  void num(const char* k, float v, int d) { if (!isnan(v) && !isinf(v)) p("\"%s\":%.*f,", k, d, v); else p("\"%s\":null,", k); }
+};
+
+void enviarStatus() {
+  using namespace fc;
+  static char buf[1700];
+  JB j(buf, sizeof(buf));
+  bool run = cyc.running();
+  float eta = run ? cyc.etaSec(t1, model) : -1;
+  float tot = run ? cyc.totalSec + eta : (cyc.ph == PH_DONE ? cyc.totalSec : 0);
+  float prog = (cyc.ph == PH_DONE) ? 100 : (run && tot > 1 ? 100.0f * cyc.totalSec / tot : 0);
+  j.p("{");
+  j.p("\"up\":%lu,", millis() / 1000UL);
+  j.num("t1", t1, 1); j.num("t2", t2, 1);
+  if (humOk) { j.num("hum", umid, 1); j.num("dew", dewPoint(tHum, umid), 1); j.num("ah", absHum(tHum, umid), 1); }
+  else j.p("\"hum\":null,\"dew\":null,\"ah\":null,");
+  j.p("\"hsrc\":%d,", humSrc);
+  j.num("amb", tRefAmbiente(), 1);
+  j.p("\"ph\":%d,\"pz\":%s,\"pid\":%d,\"nome\":\"%s\",", (int)cyc.ph, cyc.paused ? "true" : "false", perfilAtual, perfis[perfilAtual].nome);
+  j.num("tgt", perfilAtual ? cyc.target() : 0, 1); j.num("sp", setpointAtual, 1);
+  j.p("\"u\":%d,\"fan\":%d,", (int)(uCmd * 100 + 0.5f), fanPct);
+  j.p("\"el\":%d,\"eta\":%d,\"tot\":%d,", (int)cyc.totalSec, (int)eta, (int)tot);
+  j.num("prog", prog, 0); j.num("dt", tTrend, 2);
+  if (rhN >= 11) j.num("dh", rhHist[0] - rhHist[10], 0); else j.p("\"dh\":null,");
+  j.p("\"fl\":%s,\"s1\":%s,\"s2\":%s,\"cut\":%s,\"stall\":%s,\"early\":%s,\"ext\":%s,",
+      falhaSensor ? "true" : "false", (millis() - ultimoT1Ok < 10000UL && dsCount > 0) ? "true" : "false",
+      (millis() - ultimoT2Ok < 10000UL && dsCount > 1) ? "true" : "false", cutAtivo ? "true" : "false",
+      cyc.stall ? "true" : "false", cyc.earlyEnd ? "true" : "false", cyc.extended ? "true" : "false");
+  j.p("\"ai\":{\"on\":%s,\"conf\":%d,\"tau\":%d,\"k\":%.1f,\"cyc\":%d,\"ref\":%.1f,\"state\":%d},",
+      aiOn ? "true" : "false", (int)(model.confidence() * 100), (int)model.tau(), model.gain(), ciclosAprendidos, tRefAmbiente(), model.confidence() >= 0.6f ? 1 : 0);
+  j.p("\"ip\":\"%s\",\"rssi\":%d,\"heap\":%u,\"rst\":\"%s\",", WiFi.localIP().toString().c_str(), WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), resetMotivo);
+  size_t pl = strlen(waPhone);
+  j.p("\"wa\":%s,\"wat\":\"%s\",", (waPhone[0] && waKey[0]) ? "true" : "false", pl >= 4 ? waPhone + pl - 4 : "");
+  j.p("\"ev\":[");
+  uint32_t now = millis() / 1000UL;
+  for (int i = 0; i < evCount; i++) {
+    Evento& e = evs[(evHead - 1 - i + 20) % 10];
+    j.p("%s[%lu,%d,\"%s\"]", i ? "," : "", (unsigned long)(now - e.sec), e.lvl, e.msg);
+  }
+  j.p("]}");
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", buf);
+}
+
+void enviarHistorico() {
+  bool temH = false;
+  for (int i = 0; i < hCount; i++) if (hH[(hHead - hCount + i + HN) % HN] >= 0) { temH = true; break; }
+  server.sendHeader("Cache-Control", "no-store");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  char head[80];
+  snprintf(head, sizeof(head), "{\"step\":40,\"n\":%d,\"hasH\":%s,", hCount, temH ? "true" : "false");
+  server.sendContent(head);
+  const int16_t* arr[3] = {hT, hS, hH};
+  const char* nm[3] = {"t", "s", "h"};
+  String ch;
+  for (int a = 0; a < 3; a++) {
+    ch = String("\"") + nm[a] + "\":[";
+    for (int i = 0; i < hCount; i++) {
+      ch += arr[a][(hHead - hCount + i + HN) % HN];
+      if (i < hCount - 1) ch += ',';
+      if (ch.length() > 900) { server.sendContent(ch); ch = ""; }
+    }
+    ch += a < 2 ? "]," : "]}";
+    server.sendContent(ch);
+  }
+  server.sendContent("");
+}
+
+void enviarPerfis() {
+  String s = "[";
+  for (int i = 1; i < NPERFIS; i++) {
+    PerfilSecagem& p = perfis[i];
+    if (i > 1) s += ",";
+    s += "{\"id\":" + String(i) + ",\"n\":\"" + p.nome + "\",\"t\":" + String((int)p.tempAlvo) + ",\"r\":" + String(p.tempoRampaMin) + ",\"h\":" + String(p.tempoPatamarMin) + ",\"c\":" + String(p.tempoCoolMin) + "}";
+  }
+  s += "]";
+  server.send(200, "application/json", s);
+}
+
+void enviarLog() {
+  LogE l[8];
+  pai.begin("hist", true);
+  size_t n = pai.getBytes("log", l, sizeof(l));
+  pai.end();
+  int cnt = n / sizeof(LogE);
+  String s = "[";
+  for (int i = 0; i < cnt; i++) {
+    if (i) s += ",";
+    s += "[" + String(l[i].perfil) + "," + String(l[i].motivo) + "," + String(l[i].min) + "," + String(l[i].tmax10) + "]";
+  }
+  s += "]";
+  server.send(200, "application/json", s);
+}
+
+void respErro(int code, const char* msg) {
+  String s = String("{\"err\":\"") + msg + "\"}";
+  server.send(code, "application/json", s);
+}
+
+void tratarComando() {
+  // cabecalho customizado: um site de terceiros nao consegue envia-lo (o navegador bloqueia), protege contra comandos "de fora"
+  if (!server.hasHeader("X-FC")) { respErro(403, "Requisição não autorizada"); return; }
+  String a = server.arg("a");
+  const char* erro = "";
+  if (a == "start") {
+    if (!iniciarCiclo(server.arg("p").toInt(), &erro)) { respErro(409, erro); return; }
+  } else if (a == "pause") {
+    if (!cyc.running()) { respErro(409, "Nenhuma secagem em andamento"); return; }
+    cyc.paused = true; addEv(0, false, "Secagem pausada");
+  } else if (a == "resume") {
+    cyc.paused = false; addEv(0, false, "Secagem retomada");
+  } else if (a == "stop") {
+    pararCiclo();
+  } else if (a == "adj") {
+    if (!cyc.running()) { respErro(409, "Nenhuma secagem em andamento"); return; }
+    int v = constrain(server.arg("v").toInt(), -10, 10);
+    if (perfis[perfilAtual].tempAlvo + v > 85) v = (int)(85 - perfis[perfilAtual].tempAlvo);
+    cyc.offset = v;
+    addEv(0, false, "Alvo ajustado para %.0f°C", cyc.target());
+  } else if (a == "ai") {
+    aiOn = server.arg("v").toInt() != 0;
+    salvarModelo();
+    addEv(0, false, aiOn ? "Inteligência adaptativa ligada" : "Modo clássico ligado");
+  } else if (a == "resetai") {
+    model.reset(); ciclosAprendidos = 0; ctl.reset(); salvarModelo();
+    addEv(0, false, "Aprendizado apagado");
+  } else if (a == "reboot") {
+    server.send(200, "application/json", "{\"ok\":1}");
+    delay(300);
+    ESP.restart();
+    return;
+  } else if (a == "wa") {
+    String p = server.arg("phone"), k = server.arg("key");
+    if (p.length() < 8 || k.length() < 3 || p.length() >= sizeof(waPhone) || k.length() >= sizeof(waKey)) { respErro(400, "Telefone ou chave inválidos"); return; }
+    strlcpy(waPhone, p.c_str(), sizeof(waPhone)); strlcpy(waKey, k.c_str(), sizeof(waKey));
+    pai.begin("wa", false); pai.putString("phone", p); pai.putString("key", k); pai.end();
+    addEv(1, false, "WhatsApp configurado");
+  } else if (a == "watest") {
+    if (!waPhone[0]) { respErro(409, "Configure o WhatsApp primeiro"); return; }
+    waEnviar("teste de alerta. Tudo certo!");
+  } else if (a == "wadel") {
+    waPhone[0] = 0; waKey[0] = 0;
+    pai.begin("wa", false); pai.clear(); pai.end();
+    addEv(0, false, "WhatsApp removido");
+  } else { respErro(400, "Comando desconhecido"); return; }
+  server.send(200, "application/json", "{\"ok\":1}");
 }
 
 void setup() {
@@ -516,16 +871,14 @@ void setup() {
 
   Serial.begin(115200);
   Serial.println();
-  Serial.println("=== Filament Care C3 ===");
+  Serial.println("=== Filament Care C3 v" FW_VERSION " ===");
 
-  // OLED
   Wire.begin(5, 6);
   u8g2.begin();
   u8g2.setContrast(255);
   u8g2.setBusClock(400000);
   oledOk = true;
 
-  // Motivo do último reinício (ajuda a achar loop de boot)
   esp_reset_reason_t rr = esp_reset_reason();
   const char* rn = "OUTRO";
   switch (rr) {
@@ -539,24 +892,27 @@ void setup() {
     case ESP_RST_USB:      rn = "USB"; break;
     default: break;
   }
+  resetMotivo = rn;
   Serial.printf("RESET: %s (%d)\n", rn, (int)rr);
   u8g2.clearBuffer();
   u8g2.setFont(u8g2_font_5x8_tr);
   u8g2.drawStr(2, 10, "Filament Care");
-  u8g2.drawStr(2, 21, "C3 v1.1.1");
+  u8g2.drawStr(2, 21, "C3 v" FW_VERSION);
   u8g2.drawStr(2, 34, rn);
   u8g2.sendBuffer();
-  delay(2500);
+  delay(2000);
+
+  carregarPrefs();
 
   Serial.print("I2C encontrados:");
   for (uint8_t a = 1; a < 127; a++) {
     Wire.beginTransmission(a);
     if (Wire.endTransmission() == 0) Serial.printf(" 0x%02X", a);
   }
-  Serial.println("  (OLED=0x3C, BME280=0x76 ou 0x77)");
+  Serial.println("  (OLED=0x3C, BME280=0x76/0x77, AHT20=0x38)");
   for (int a = 0x76; a <= 0x77; a++) {
     Wire.beginTransmission(a);
-    Wire.write(0xD0);   // registrador do ID do chip
+    Wire.write(0xD0);
     if (Wire.endTransmission() == 0 && Wire.requestFrom(a, 1) == 1) {
       int id = Wire.read();
       Serial.printf("Chip em 0x%02X: ID 0x%02X -> %s\n", a, id,
@@ -564,25 +920,14 @@ void setup() {
                     (id >= 0x56 && id <= 0x58) ? "BMP280 (NAO mede umidade)" : "desconhecido");
     }
   }
-  bmeOk = bme.begin(0x76) || bme.begin(0x77);
-  Serial.println(bmeOk ? "BME280 OK" : "BME280 NAO ENCONTRADO");
-  // Nível da linha de dado em repouso, sem pull-up interno (equivale a medir DAT com o multímetro)
+  detectarUmidade();
+  Serial.printf("Sensor de umidade: %s\n", humSrc == 1 ? "BME280" : (humSrc == 2 ? "AHT20" : "nenhum (a IA usa so a temperatura)"));
+
   pinMode(ONE_WIRE_BUS, INPUT);
   delay(20);
   Serial.printf("Linha de dado (GPIO %d) em repouso: %s\n", ONE_WIRE_BUS,
                 digitalRead(ONE_WIRE_BUS) ? "ALTA (pull-up ok)" : "BAIXA (curto, sem pull-up ou sem alimentacao)");
-  // Procura presença de dispositivo 1-Wire em vários pinos (acha pino impresso errado na placa)
-  {
-    Serial.print("1-Wire presente em GPIO:");
-    const int cand[] = {0, 1, 3, 4, 10, 20, 21};   // fora: 2 (aquecedor) e 7 (ventoinha)
-    bool achou = false;
-    for (int g : cand) {
-      owPin = g; owInitPin();
-      if (owReset()) { Serial.printf(" %d", g); achou = true; }
-    }
-    owPin = ONE_WIRE_BUS; owInitPin();
-    Serial.println(achou ? "  (esperado: 3)" : " nenhum (sem sensor/pull-up/alimentacao)");
-  }
+  owPin = ONE_WIRE_BUS; owInitPin();
   dsCount = owScan();
   Serial.printf("DS18B20 encontrados: %d\n", dsCount);
   for (int i = 0; i < dsCount; i++) {
@@ -600,42 +945,19 @@ void setup() {
   atualizarOLED();
   Serial.println("STEP 2: oled ok");
 
-  server.on("/", []() { server.send_P(200, "text/html", INDEX_HTML); });
-  
-  server.on("/status", []() {
-    PerfilSecagem p = perfis[perfilAtual];
-    unsigned long dec = (perfilAtual == 0) ? 0 : (millis() - inicioCicloMs) / 60000UL;
-    int tot = p.tempoRampaMin + p.tempoPatamarMin + p.tempoCoolMin;
-    String json = "{";
-    json += "\"t1\":" + String(t1, 1) + ",";
-    json += "\"t2\":" + String(t2, 1) + ",";
-    json += "\"hum\":" + String(umid, 1) + ",";
-    json += "\"perfil\":\"" + p.nome + "\",";
-    json += "\"fase\":\"" + faseAtual + "\",";
-    json += "\"sp\":" + String(setpointAtual, 1) + ",";
-    json += "\"heater\":" + String(pwmHeater) + ",";
-    json += "\"fan\":" + String(pwmFan) + ",";
-    json += "\"minDecorridos\":" + String(dec) + ",";
-    json += "\"minTotal\":" + String(tot);
-    json += "}";
-    server.send(200, "application/json", json);
-  });
-
-  server.on("/set", []() {
-    if (server.hasArg("p")) {
-      int p = server.arg("p").toInt();
-      if (p >= 0 && p <= 4) {
-        perfilAtual = p;
-        inicioCicloMs = millis();
-        tempInicialCiclo = (t1 > 10.0) ? t1 : 25.0;
-      }
-    }
-    server.send(200, "text/plain", "OK");
-  });
-
+  server.on("/", []() { server.sendHeader("Cache-Control", "no-cache"); server.send_P(200, "text/html", UI_HTML); });
+  server.on("/status", enviarStatus);
+  server.on("/history", enviarHistorico);
+  server.on("/profiles", enviarPerfis);
+  server.on("/log", enviarLog);
+  server.on("/cmd", tratarComando);
+  static const char* hk[] = {"X-FC"};
+  server.collectHeaders(hk, 1);
   Serial.println("STEP 3: rotas ok");
   server.begin();
   Serial.println("STEP 4: servidor ok");
+  xTaskCreate(waTask, "wa", 8192, NULL, 1, NULL);
+  addEv(0, false, "Sistema iniciado (v" FW_VERSION ")");
 }
 
 unsigned long ultimoCiclo = 0;
@@ -644,21 +966,17 @@ void loop() {
   verificarComandosSerial();
   atualizarLed();
   manutencaoWifi();
+  aplicarAquecedor();
 
   if (millis() - ultimoCiclo >= 1500) {
     ultimoCiclo = millis();
-    static unsigned long ultimaBuscaBme = 0, ultimoDiag = 0;
-    if (!bmeOk && millis() - ultimaBuscaBme > 5000UL) {
-      ultimaBuscaBme = millis();
-      bmeOk = bme.begin(0x76) || bme.begin(0x77);
-    }
+    static unsigned long ultimoDiag = 0;
     if (millis() - ultimoDiag > 5000UL) {
       ultimoDiag = millis();
-      Serial.printf("DIAG ds=%d bme=%d t1=%.1f t2=%.1f umid=%.0f\n", dsCount, (int)bmeOk, t1, t2, umid);
+      Serial.printf("DIAG ds=%d hum=%d t1=%.1f t2=%.1f u=%.0f%% umid=%.0f ph=%d\n", dsCount, humSrc, t1, t2, uCmd * 100, umid, (int)cyc.ph);
       if (dsCount == 0) {
-        // diagnóstico ao vivo do barramento: mexa nos fios e veja o resultado mudar
         owPin = ONE_WIRE_BUS;
-        pinMode(owPin, INPUT);                 // sem pull-up interno: mede o pull-up externo
+        pinMode(owPin, INPUT);
         delay(2);
         int nivel = digitalRead(owPin);
         owInitPin();
@@ -666,13 +984,8 @@ void loop() {
         Serial.printf("DIAG-1W GPIO%d linha=%s presenca=%d\n", owPin, nivel ? "ALTA" : "BAIXA", (int)pres);
       }
     }
-    static bool primeiro = true;
-    if (primeiro) Serial.println("LOOP 1: sensores");
     lerSensores();
-    if (primeiro) Serial.println("LOOP 2: controle");
-    processarRampaEControle();
-    if (primeiro) Serial.println("LOOP 3: oled");
+    controleTick();
     atualizarOLED();
-    if (primeiro) { Serial.println("LOOP 4: ok"); primeiro = false; }
   }
 }
