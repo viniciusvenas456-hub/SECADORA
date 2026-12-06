@@ -68,6 +68,8 @@ fc::ThermalModel model;
 fc::Controller ctl;
 fc::Cycle cyc;
 fc::HumTrend htr;
+fc::Pid pid;
+fc::AutoTune tune;
 bool aiOn = true;
 float uCmd = 0;                 // potencia pedida ao aquecedor (0..1)
 int fanPct = 0;
@@ -85,8 +87,9 @@ struct Evento { uint32_t sec; uint8_t lvl; char msg[64]; };
 Evento evs[10];
 int evCount = 0, evHead = 0;
 
-// ---- WhatsApp (CallMeBot) ----
-char waPhone[24] = "", waKey[24] = "";
+// ---- avisos no celular (CallMeBot / Telegram / ntfy) ----
+char waPhone[40] = "", waKey[72] = "";
+uint8_t waMode = 0;            // 0 = desligado, 1 = CallMeBot, 2 = Telegram, 3 = ntfy
 char waMsg[200];
 volatile bool waPending = false;
 
@@ -316,8 +319,13 @@ String urlEnc(const char* s) {
   return o;
 }
 
+bool waConfigurado() {
+  if (waMode == 3) return waPhone[0] != 0;
+  return (waMode == 1 || waMode == 2) && waPhone[0] && waKey[0];
+}
+
 void waEnviar(const char* msg) {
-  if (!waPhone[0] || !waKey[0] || waPending) return;
+  if (!waConfigurado() || waPending) return;
   snprintf(waMsg, sizeof(waMsg), "Filament Care: %s", msg);
   waPending = true;
 }
@@ -329,11 +337,16 @@ void waTask(void*) {
         WiFiClientSecure cli;
         cli.setInsecure();
         HTTPClient http;
-        String url = "https://api.callmebot.com/whatsapp.php?phone=" + urlEnc(waPhone) + "&text=" + urlEnc(waMsg) + "&apikey=" + urlEnc(waKey);
+        String url; bool post = false;
+        if (waMode == 1) url = "https://api.callmebot.com/whatsapp.php?phone=" + urlEnc(waPhone) + "&text=" + urlEnc(waMsg) + "&apikey=" + urlEnc(waKey);
+        else if (waMode == 2) url = String("https://api.telegram.org/bot") + waKey + "/sendMessage?chat_id=" + urlEnc(waPhone) + "&text=" + urlEnc(waMsg);
+        else if (waMode == 3) { url = String("https://ntfy.sh/") + waPhone; post = true; }
         http.setTimeout(8000);
-        if (http.begin(cli, url)) {
-          int c = http.GET();
-          Serial.printf("WA http %d\n", c);
+        if (url.length() && http.begin(cli, url)) {
+          int c;
+          if (post) { http.addHeader("Content-Type", "text/plain; charset=utf-8"); c = http.POST(String(waMsg)); }
+          else c = http.GET();
+          Serial.printf("AVISO http %d\n", c);
           http.end();
         }
       }
@@ -362,6 +375,7 @@ void salvarModelo() {
   pai.begin("ai", false);
   pai.putFloat("th1", model.th1); pai.putFloat("th2", model.th2);
   pai.putUShort("nH", model.nHeat); pai.putUShort("nC", model.nCool); pai.putUShort("nS", model.nSteady);
+  pai.putFloat("kp", pid.kp); pai.putFloat("ki", pid.ki); pai.putFloat("kd", pid.kd);
   pai.putUShort("cyc", ciclosAprendidos); pai.putFloat("amb", ambSalvo); pai.putBool("on", aiOn);
   pai.end();
 }
@@ -373,13 +387,16 @@ void carregarPrefs() {
     model.th1 = a; model.th2 = b;
     model.nHeat = pai.getUShort("nH", 0); model.nCool = pai.getUShort("nC", 0); model.nSteady = pai.getUShort("nS", 0);
   }
+  pid.kp = pai.getFloat("kp", pid.kp); pid.ki = pai.getFloat("ki", pid.ki); pid.kd = pai.getFloat("kd", pid.kd);
   ciclosAprendidos = pai.getUShort("cyc", 0);
   ambSalvo = pai.getFloat("amb", 25.0f);
   aiOn = pai.getBool("on", true);
   pai.end();
   pai.begin("wa", true);
   String p = pai.getString("phone", ""), k = pai.getString("key", "");
+  uint8_t md = pai.getUChar("mode", p.length() ? 1 : 0);
   pai.end();
+  waMode = md;
   strlcpy(waPhone, p.c_str(), sizeof(waPhone));
   strlcpy(waKey, k.c_str(), sizeof(waKey));
 }
@@ -477,7 +494,7 @@ bool iniciarCiclo(int id, const char** erro) {
   fc::CycleCfg cfg{p.tempAlvo, p.tempoRampaMin, p.tempoPatamarMin, p.tempoCoolMin};
   cyc.start(cfg, ref);
   cyc.tMax = t1;
-  model.have = false; ctl.reset(); htr.clear();
+  model.have = false; ctl.reset(); pid.reset(); tune.abort(); htr.clear();
   hCount = 0; hHead = 0;
   addEv(1, false, "Ciclo iniciado: %s %.0f°C", p.nome, p.tempAlvo);
   return true;
@@ -490,7 +507,7 @@ void pararCiclo() {
   }
   cyc.stop();
   perfilAtual = 0;
-  uCmd = 0; ctl.reset();
+  uCmd = 0; ctl.reset(); pid.reset(); tune.abort();
   salvarModelo();
 }
 
@@ -502,6 +519,7 @@ void aplicarAquecedor() {   // proporcional ao tempo (janela de 2 s): serve para
   digitalWrite(PIN_HEATER, on ? HIGH : LOW);
 }
 
+bool tuneFalhou = false;
 float rhHist[11]; int rhN = 0;
 float tTrend = 0;
 
@@ -549,13 +567,23 @@ void controleTick() {
   if (ativo) {
     setpointAtual = cyc.setpoint();
     float u;
-    if (aiOn) u = ctl.step(setpointAtual, t1, cyc.tRef, dt, model);
-    else { float e = setpointAtual - t1; u = (e <= 0) ? 0 : constrain(e * 45.0f, 40.0f, 255.0f) / 255.0f; }
+    if (tune.active && (cyc.ph != PH_HOLD || cyc.paused)) { tune.abort(); addEv(2, false, "Autoajuste cancelado (ciclo saiu do patamar)"); }
+    if (tune.active) {
+      u = tune.step(t1, dt);
+      if (tune.done) {
+        pid.kp = tune.kp; pid.ki = tune.ki; pid.kd = tune.kd; pid.reset(); aiOn = false; salvarModelo();
+        tune.done = false;
+        addEv(1, false, "Autoajuste concluido: Kp %.3f Ki %.5f Kd %.1f (PID ligado)", pid.kp, pid.ki, pid.kd);
+      } else if (tune.failed) { tune.failed = false; tuneFalhou = true; addEv(3, false, "Autoajuste falhou: oscilacao nao detectada"); }
+    }
+    else if (aiOn) u = ctl.step(setpointAtual, t1, cyc.tRef, dt, model);
+    else u = pid.step(setpointAtual, t1, dt);
     if (t2 > 95.0f) u = 0;                       // limite suave do elemento antes do corte duro
     uCmd = u;
   } else {
     uCmd = 0; setpointAtual = 0;
-    if (!cyc.running()) ctl.reset();
+    if (!cyc.running()) { ctl.reset(); pid.reset(); tune.abort(); }
+    else pid.reset();
   }
 
   // --- ventoinha ---
@@ -716,7 +744,7 @@ struct JB {
 
 void enviarStatus() {
   using namespace fc;
-  static char buf[1700];
+  static char buf[2100];
   JB j(buf, sizeof(buf));
   bool run = cyc.running();
   float eta = run ? cyc.etaSec(t1, model) : -1;
@@ -741,9 +769,11 @@ void enviarStatus() {
       cyc.stall ? "true" : "false", cyc.earlyEnd ? "true" : "false", cyc.extended ? "true" : "false");
   j.p("\"ai\":{\"on\":%s,\"conf\":%d,\"tau\":%d,\"k\":%.1f,\"cyc\":%d,\"ref\":%.1f,\"state\":%d},",
       aiOn ? "true" : "false", (int)(model.confidence() * 100), (int)model.tau(), model.gain(), ciclosAprendidos, tRefAmbiente(), model.confidence() >= 0.6f ? 1 : 0);
+  j.p("\"pid\":{\"kp\":%.4f,\"ki\":%.6f,\"kd\":%.2f,\"p\":%d,\"i\":%d,\"d\":%d,\"at\":%d,\"atc\":%d,\"atn\":%d,\"atf\":%s},",
+      pid.kp, pid.ki, pid.kd, (int)(pid.pT * 100), (int)(pid.iT * 100), (int)(pid.dT * 100), tune.active ? 1 : 0, tune.cnt, fc::AutoTune::NEED, tuneFalhou ? "true" : "false");
   j.p("\"ip\":\"%s\",\"rssi\":%d,\"heap\":%u,\"rst\":\"%s\",", WiFi.localIP().toString().c_str(), WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), resetMotivo);
   size_t pl = strlen(waPhone);
-  j.p("\"wa\":%s,\"wat\":\"%s\",", (waPhone[0] && waKey[0]) ? "true" : "false", pl >= 4 ? waPhone + pl - 4 : "");
+  j.p("\"wa\":%s,\"wm\":%d,\"wat\":\"%s\",", waConfigurado() ? "true" : "false", (int)waMode, pl >= 4 ? waPhone + pl - 4 : "");
   j.p("\"ev\":[");
   uint32_t now = millis() / 1000UL;
   for (int i = 0; i < evCount; i++) {
@@ -834,7 +864,25 @@ void tratarComando() {
   } else if (a == "ai") {
     aiOn = server.arg("v").toInt() != 0;
     salvarModelo();
-    addEv(0, false, aiOn ? "Inteligência adaptativa ligada" : "Modo clássico ligado");
+    tune.abort();
+    pid.reset();
+    addEv(0, false, aiOn ? "Inteligência adaptativa ligada" : "Modo PID manual ligado");
+  } else if (a == "pid") {
+    float kp = server.arg("kp").toFloat(), ki = server.arg("ki").toFloat(), kd = server.arg("kd").toFloat();
+    if (!(kp >= 0 && kp <= 5) || !(ki >= 0 && ki <= 0.05f) || !(kd >= 0 && kd <= 2000)) { respErro(400, "Valores fora da faixa (Kp 0-5, Ki 0-0,05, Kd 0-2000)"); return; }
+    pid.kp = kp; pid.ki = ki; pid.kd = kd; pid.reset(); salvarModelo();
+    addEv(0, false, "PID ajustado: Kp %.3f Ki %.5f Kd %.1f", kp, ki, kd);
+  } else if (a == "pidreset") {
+    pid.kp = 0.15f; pid.ki = 0.0003f; pid.kd = 0.0f; pid.reset(); salvarModelo();
+    addEv(0, false, "PID voltou aos valores padrao");
+  } else if (a == "tune") {
+    if (!cyc.running() || cyc.paused || cyc.ph != fc::PH_HOLD) { respErro(409, "Inicie a secagem e espere chegar na temperatura (patamar)"); return; }
+    float uss = (cyc.target() - cyc.tRef) / model.gain();
+    tuneFalhou = false;
+    tune.begin(cyc.target(), fc::clampf(2.0f * uss, 0.3f, 1.0f));
+    addEv(0, false, "Autoajuste do PID iniciado (leva de 20 min a 2 h)");
+  } else if (a == "tuneoff") {
+    tune.abort(); addEv(0, false, "Autoajuste cancelado");
   } else if (a == "resetai") {
     model.reset(); ciclosAprendidos = 0; ctl.reset(); salvarModelo();
     addEv(0, false, "Aprendizado apagado");
@@ -844,18 +892,24 @@ void tratarComando() {
     ESP.restart();
     return;
   } else if (a == "wa") {
+    int md = server.arg("mode").toInt();
     String p = server.arg("phone"), k = server.arg("key");
-    if (p.length() < 8 || k.length() < 3 || p.length() >= sizeof(waPhone) || k.length() >= sizeof(waKey)) { respErro(400, "Telefone ou chave inválidos"); return; }
+    p.trim(); k.trim();
+    if (md < 1 || md > 3) { respErro(400, "Serviço inválido"); return; }
+    if (p.length() < 3 || p.length() >= sizeof(waPhone) || k.length() >= sizeof(waKey) || (md != 3 && k.length() < 3)) { respErro(400, "Dados inválidos"); return; }
+    for (unsigned i = 0; i < p.length(); i++) { char c = p[i]; if (!(isalnum((unsigned char)c) || c == '+' || c == '-' || c == '_')) { respErro(400, "Use só letras, números, + - _"); return; } }
+    for (unsigned i = 0; i < k.length(); i++) { char c = k[i]; if (!(isalnum((unsigned char)c) || c == ':' || c == '-' || c == '_')) { respErro(400, "Chave com caractere inválido"); return; } }
+    waMode = md;
     strlcpy(waPhone, p.c_str(), sizeof(waPhone)); strlcpy(waKey, k.c_str(), sizeof(waKey));
-    pai.begin("wa", false); pai.putString("phone", p); pai.putString("key", k); pai.end();
-    addEv(1, false, "WhatsApp configurado");
+    pai.begin("wa", false); pai.putString("phone", p); pai.putString("key", k); pai.putUChar("mode", waMode); pai.end();
+    addEv(1, false, "Avisos no celular configurados");
   } else if (a == "watest") {
-    if (!waPhone[0]) { respErro(409, "Configure o WhatsApp primeiro"); return; }
+    if (!waConfigurado()) { respErro(409, "Configure os avisos primeiro"); return; }
     waEnviar("teste de alerta. Tudo certo!");
   } else if (a == "wadel") {
-    waPhone[0] = 0; waKey[0] = 0;
+    waPhone[0] = 0; waKey[0] = 0; waMode = 0;
     pai.begin("wa", false); pai.clear(); pai.end();
-    addEv(0, false, "WhatsApp removido");
+    addEv(0, false, "Avisos no celular removidos");
   } else { respErro(400, "Comando desconhecido"); return; }
   server.send(200, "application/json", "{\"ok\":1}");
 }
@@ -956,7 +1010,7 @@ void setup() {
   Serial.println("STEP 3: rotas ok");
   server.begin();
   Serial.println("STEP 4: servidor ok");
-  xTaskCreate(waTask, "wa", 8192, NULL, 1, NULL);
+  xTaskCreate(waTask, "wa", 12288, NULL, 1, NULL);
   addEv(0, false, "Sistema iniciado (v" FW_VERSION ")");
 }
 
