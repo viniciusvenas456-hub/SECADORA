@@ -27,24 +27,28 @@ WebServer server(80);
 Preferences prefs;      // namespace "wifi"
 Preferences pai;        // namespace "ai"
 
-struct PerfilSecagem {
-  const char* nome;
-  float tempAlvo;
-  int tempoRampaMin;
-  int tempoPatamarMin;
-  int tempoCoolMin;
-};
+// Perfil = ate 6 etapas (temperatura, minutos, umidade opcional para encerrar a etapa antes) + minutos de resfriamento
+struct EtapaP { uint8_t temp; uint16_t dur; uint8_t hum; };
+struct Perfil { char nome[14]; uint16_t cool; uint8_t n; EtapaP st[6]; };
 
-#define NPERFIS 7
-PerfilSecagem perfis[NPERFIS] = {
-  {"Parado", 0.0, 0, 0, 0},
-  {"PLA",    50.0, 15, 240, 15},
-  {"PETG",   65.0, 20, 360, 20},
-  {"ASA",    80.0, 25, 360, 25},
-  {"ABS",    80.0, 25, 360, 25},
-  {"TPU",    50.0, 15, 240, 15},
-  {"Nylon",  70.0, 20, 480, 20}
-};
+#define PERF_MAX 11          // indice 0 = "Parado" (reservado) + ate 10 perfis
+Perfil perfis[PERF_MAX];
+int nPerfis = 1;
+
+void perfisPadrao() {
+  static const Perfil padrao[] = {
+    {"PLA",   15, 1, {{50, 240, 0}}},
+    {"PETG",  20, 1, {{65, 360, 0}}},
+    {"ASA",   25, 1, {{80, 360, 0}}},
+    {"ABS",   25, 1, {{80, 360, 0}}},
+    {"TPU",   15, 1, {{50, 240, 0}}},
+    {"Nylon", 20, 1, {{70, 480, 0}}}
+  };
+  memset(perfis, 0, sizeof(perfis));
+  strlcpy(perfis[0].nome, "Parado", sizeof(perfis[0].nome));
+  nPerfis = 1;
+  for (unsigned i = 0; i < sizeof(padrao) / sizeof(padrao[0]); i++) perfis[nPerfis++] = padrao[i];
+}
 
 int perfilAtual = 0;
 float setpointAtual = 0.0;
@@ -369,6 +373,32 @@ void addEv(int lvl, bool wa, const char* fmt, ...) {
   if (wa) waEnviar(e.msg);
 }
 
+void salvarPerfis() {
+  pai.begin("prof", false);
+  pai.putUChar("n", nPerfis);
+  pai.putBytes("tab", &perfis[1], (nPerfis - 1) * sizeof(Perfil));
+  pai.end();
+}
+
+void carregarPerfis() {
+  perfisPadrao();
+  pai.begin("prof", true);
+  int n = pai.getUChar("n", 0);
+  if (n >= 2 && n <= PERF_MAX) {
+    Perfil tmp[PERF_MAX];
+    size_t lido = pai.getBytes("tab", tmp, (n - 1) * sizeof(Perfil));
+    if (lido == (size_t)(n - 1) * sizeof(Perfil)) {
+      bool ok = true;
+      for (int i = 0; i < n - 1; i++) {
+        tmp[i].nome[sizeof(tmp[i].nome) - 1] = 0;
+        if (tmp[i].n < 1 || tmp[i].n > 6) ok = false;
+      }
+      if (ok) { for (int i = 0; i < n - 1; i++) perfis[1 + i] = tmp[i]; nPerfis = n; }
+    }
+  }
+  pai.end();
+}
+
 struct LogE { uint8_t perfil, motivo; uint16_t min; int16_t tmax10; };
 
 void salvarModelo() {
@@ -484,19 +514,22 @@ void lerSensores() {
 float tRefAmbiente() { return cyc.ph != fc::PH_IDLE ? cyc.tRef : ambSalvo; }
 
 bool iniciarCiclo(int id, const char** erro) {
-  if (id < 1 || id >= NPERFIS) { *erro = "Perfil inválido"; return false; }
+  if (id < 1 || id >= nPerfis) { *erro = "Perfil inválido"; return false; }
   if (falhaSensor || dsCount < 2) { *erro = "Sensores com falha: não é seguro aquecer"; return false; }
-  PerfilSecagem& p = perfis[id];
+  Perfil& p = perfis[id];
   perfilAtual = id;
   float ref = t1;
   if (t1 > 35.0f) ref = ambSalvo;            // camara ainda quente: usa o ambiente guardado
   else if (fabsf(ref - ambSalvo) > 1.0f) { ambSalvo = ref; salvarModelo(); }
-  fc::CycleCfg cfg{p.tempAlvo, p.tempoRampaMin, p.tempoPatamarMin, p.tempoCoolMin};
+  fc::CycleCfg cfg{};
+  cfg.n = p.n; cfg.coolMin = p.cool;
+  for (int i = 0; i < p.n; i++) cfg.st[i] = {(float)p.st[i].temp, (int)p.st[i].dur, (float)p.st[i].hum};
   cyc.start(cfg, ref);
+  cyc.autoHum = aiOn;                 // decisao automatica por umidade so com a IA ligada
   cyc.tMax = t1;
   model.have = false; ctl.reset(); pid.reset(); tune.abort(); htr.clear();
   hCount = 0; hHead = 0;
-  addEv(1, false, "Ciclo iniciado: %s %.0f°C", p.nome, p.tempAlvo);
+  addEv(1, false, "Ciclo iniciado: %s (%d etapa%s)", p.nome, p.n, p.n > 1 ? "s" : "");
   return true;
 }
 
@@ -520,6 +553,7 @@ void aplicarAquecedor() {   // proporcional ao tempo (janela de 2 s): serve para
 }
 
 bool tuneFalhou = false;
+float calRef = 25;
 float rhHist[11]; int rhN = 0;
 float tTrend = 0;
 
@@ -543,12 +577,13 @@ void controleTick() {
   // --- relógio do ciclo ---
   float slope = htr.slope(30);
   if (cyc.running() && !falhaSensor) {
-    Phase antes = cyc.ph; float extraAntes = cyc.holdExtra; bool stallAntes = cyc.stall;
+    Phase antes = cyc.ph; float extraAntes = cyc.holdExtra; bool stallAntes = cyc.stall; int etapaAntes = cyc.step;
     cyc.tick(dt, t1, humOk, umid, slope);
-    if (antes == PH_HEAT && cyc.ph == PH_HOLD) addEv(0, false, "Atingiu %.0f°C: patamar iniciado", cyc.target());
+    if (cyc.step != etapaAntes) addEv(0, false, "Etapa %d concluída (%s). Etapa %d/%d: alvo %.0f°C", etapaAntes + 1, cyc.lastByHum ? "umidade atingida" : "tempo", cyc.step + 1, cyc.cfg.n, cyc.target());
+    if (antes == PH_HEAT && cyc.ph == PH_HOLD) addEv(0, false, "Atingiu %.0f°C: etapa %d/%d em andamento", cyc.target(), cyc.step + 1, cyc.cfg.n);
     if (cyc.holdExtra > extraAntes) addEv(2, false, "Umidade ainda alta: patamar estendido +10 min");
     if (cyc.stall && !stallAntes) addEv(2, true, "Não atinge a temperatura em 2h30: verifique aquecedor");
-    if (antes == PH_HOLD && cyc.ph == PH_COOL) addEv(0, false, cyc.earlyEnd ? "Umidade estável: secagem concluída antes do tempo" : "Patamar concluído: resfriando");
+    if (antes == PH_HOLD && cyc.ph == PH_COOL) addEv(0, false, cyc.earlyEnd ? "Umidade atingida: secagem concluída antes do tempo" : "Etapas concluídas: resfriando");
     if (cyc.ph == PH_DONE) {
       addEv(1, true, "Secagem concluída! %s em %d h %02d min", perfis[perfilAtual].nome, (int)(cyc.totalSec / 3600), ((int)(cyc.totalSec / 60)) % 60);
       registrarCiclo(cyc.earlyEnd ? END_HUMIDITY : END_TIME);
@@ -562,19 +597,23 @@ void controleTick() {
     if (quarto > quartoAnt && quarto < 4 && quarto > 0) { addEv(0, false, "Progresso: %d%%", quarto * 25); quartoAnt = quarto; }
   }
 
+  // --- calibração do PID (independente de perfil) ---
+  if (tune.active && cyc.running()) tune.abort();
+  if (tune.active && (falhaSensor || cutAtivo)) { tune.abort(); addEv(2, false, "Calibração do PID cancelada (falha de segurança)"); }
+  bool cal = tune.active;
+
   // --- potência do aquecedor ---
-  bool ativo = cyc.running() && !cyc.paused && cyc.ph != PH_COOL && !falhaSensor && !cutAtivo;
+  bool ativo = (cyc.running() && !cyc.paused && cyc.ph != PH_COOL && !falhaSensor && !cutAtivo) || cal;
   if (ativo) {
-    setpointAtual = cyc.setpoint();
+    setpointAtual = cal ? tune.sp : cyc.setpoint();
     float u;
-    if (tune.active && (cyc.ph != PH_HOLD || cyc.paused)) { tune.abort(); addEv(2, false, "Autoajuste cancelado (ciclo saiu do patamar)"); }
-    if (tune.active) {
+    if (cal) {
       u = tune.step(t1, dt);
       if (tune.done) {
         pid.kp = tune.kp; pid.ki = tune.ki; pid.kd = tune.kd; pid.reset(); aiOn = false; salvarModelo();
         tune.done = false;
-        addEv(1, false, "Autoajuste concluido: Kp %.3f Ki %.5f Kd %.1f (PID ligado)", pid.kp, pid.ki, pid.kd);
-      } else if (tune.failed) { tune.failed = false; tuneFalhou = true; addEv(3, false, "Autoajuste falhou: oscilacao nao detectada"); }
+        addEv(1, true, "Calibração concluída: Kp %.3f Ki %.5f Kd %.1f (modo PID ligado)", pid.kp, pid.ki, pid.kd);
+      } else if (tune.failed) { tune.failed = false; tuneFalhou = true; addEv(3, true, "Calibração falhou: oscilação não detectada"); }
     }
     else if (aiOn) u = ctl.step(setpointAtual, t1, cyc.tRef, dt, model);
     else u = pid.step(setpointAtual, t1, dt);
@@ -582,13 +621,13 @@ void controleTick() {
     uCmd = u;
   } else {
     uCmd = 0; setpointAtual = 0;
-    if (!cyc.running()) { ctl.reset(); pid.reset(); tune.abort(); }
-    else pid.reset();
+    ctl.reset(); pid.reset();
   }
 
   // --- ventoinha ---
   int fan;
   if (falhaSensor || cutAtivo) fan = 255;
+  else if (tune.active) fan = 255;
   else if (!cyc.running()) fan = (t1 > 38.0f) ? 160 : 0;
   else if (cyc.paused) fan = 200;
   else if (cyc.ph == PH_HEAT) fan = 200;
@@ -598,14 +637,14 @@ void controleTick() {
 
   // --- aprendizado do modelo (a cada 15 s) ---
   static float uAcc = 0, tAcc = 0;
-  if (cyc.running() && !cyc.paused && !falhaSensor) {
+  if ((cyc.running() && !cyc.paused && !falhaSensor) || (tune.active && !falhaSensor)) {
     uAcc += uCmd * dt; tAcc += dt;
-    if (tAcc >= ThermalModel::kDt) { model.observe(t1, cyc.tRef, uAcc / tAcc); uAcc = 0; tAcc = 0; }
+    if (tAcc >= ThermalModel::kDt) { model.observe(t1, cyc.running() ? cyc.tRef : calRef, uAcc / tAcc); uAcc = 0; tAcc = 0; }
   } else { uAcc = 0; tAcc = 0; model.have = false; }
 
   // --- histórico do gráfico (30 s) e tendências (60 s) ---
   static unsigned long uh = 0, um = 0, ud = 0, uSalva = 0;
-  if (cyc.running() && m - uh >= 40000UL) {
+  if ((cyc.running() || tune.active) && m - uh >= 40000UL) {
     uh = m;
     hT[hHead] = (int16_t)(t1 * 10); hS[hHead] = (int16_t)(setpointAtual * 10); hH[hHead] = humOk ? (int16_t)(umid * 10) : -1;
     hHead = (hHead + 1) % HN; if (hCount < HN) hCount++;
@@ -759,6 +798,7 @@ void enviarStatus() {
   j.num("amb", tRefAmbiente(), 1);
   j.p("\"ph\":%d,\"pz\":%s,\"pid\":%d,\"nome\":\"%s\",", (int)cyc.ph, cyc.paused ? "true" : "false", perfilAtual, perfis[perfilAtual].nome);
   j.num("tgt", perfilAtual ? cyc.target() : 0, 1); j.num("sp", setpointAtual, 1);
+  j.p("\"off\":%d,\"st\":%d,\"sn\":%d,\"hl\":%d,", (int)cyc.offset, perfilAtual ? cyc.step + 1 : 0, perfilAtual ? cyc.cfg.n : 0, perfilAtual ? (int)cyc.cfg.st[cyc.step].humMax : 0);
   j.p("\"u\":%d,\"fan\":%d,", (int)(uCmd * 100 + 0.5f), fanPct);
   j.p("\"el\":%d,\"eta\":%d,\"tot\":%d,", (int)cyc.totalSec, (int)eta, (int)tot);
   j.num("prog", prog, 0); j.num("dt", tTrend, 2);
@@ -769,8 +809,8 @@ void enviarStatus() {
       cyc.stall ? "true" : "false", cyc.earlyEnd ? "true" : "false", cyc.extended ? "true" : "false");
   j.p("\"ai\":{\"on\":%s,\"conf\":%d,\"tau\":%d,\"k\":%.1f,\"cyc\":%d,\"ref\":%.1f,\"state\":%d},",
       aiOn ? "true" : "false", (int)(model.confidence() * 100), (int)model.tau(), model.gain(), ciclosAprendidos, tRefAmbiente(), model.confidence() >= 0.6f ? 1 : 0);
-  j.p("\"pid\":{\"kp\":%.4f,\"ki\":%.6f,\"kd\":%.2f,\"p\":%d,\"i\":%d,\"d\":%d,\"at\":%d,\"atc\":%d,\"atn\":%d,\"atf\":%s},",
-      pid.kp, pid.ki, pid.kd, (int)(pid.pT * 100), (int)(pid.iT * 100), (int)(pid.dT * 100), tune.active ? 1 : 0, tune.cnt, fc::AutoTune::NEED, tuneFalhou ? "true" : "false");
+  j.p("\"pid\":{\"kp\":%.4f,\"ki\":%.6f,\"kd\":%.2f,\"p\":%d,\"i\":%d,\"d\":%d,\"at\":%d,\"atc\":%d,\"atn\":%d,\"atf\":%s,\"att\":%d,\"atp\":%d},",
+      pid.kp, pid.ki, pid.kd, (int)(pid.pT * 100), (int)(pid.iT * 100), (int)(pid.dT * 100), tune.active ? 1 : 0, tune.cnt, fc::AutoTune::NEED, tuneFalhou ? "true" : "false", (int)(tune.sp + 0.5f), tune.tSw > 0 ? 1 : 0);
   j.p("\"ip\":\"%s\",\"rssi\":%d,\"heap\":%u,\"rst\":\"%s\",", WiFi.localIP().toString().c_str(), WiFi.RSSI(), (unsigned)ESP.getFreeHeap(), resetMotivo);
   size_t pl = strlen(waPhone);
   j.p("\"wa\":%s,\"wm\":%d,\"wat\":\"%s\",", waConfigurado() ? "true" : "false", (int)waMode, pl >= 4 ? waPhone + pl - 4 : "");
@@ -812,10 +852,15 @@ void enviarHistorico() {
 
 void enviarPerfis() {
   String s = "[";
-  for (int i = 1; i < NPERFIS; i++) {
-    PerfilSecagem& p = perfis[i];
+  for (int i = 1; i < nPerfis; i++) {
+    Perfil& p = perfis[i];
     if (i > 1) s += ",";
-    s += "{\"id\":" + String(i) + ",\"n\":\"" + p.nome + "\",\"t\":" + String((int)p.tempAlvo) + ",\"r\":" + String(p.tempoRampaMin) + ",\"h\":" + String(p.tempoPatamarMin) + ",\"c\":" + String(p.tempoCoolMin) + "}";
+    s += "{\"id\":" + String(i) + ",\"n\":\"" + p.nome + "\",\"c\":" + String(p.cool) + ",\"s\":[";
+    for (int k = 0; k < p.n; k++) {
+      if (k) s += ",";
+      s += "[" + String(p.st[k].temp) + "," + String(p.st[k].dur) + "," + String(p.st[k].hum) + "]";
+    }
+    s += "]}";
   }
   s += "]";
   server.send(200, "application/json", s);
@@ -858,7 +903,10 @@ void tratarComando() {
   } else if (a == "adj") {
     if (!cyc.running()) { respErro(409, "Nenhuma secagem em andamento"); return; }
     int v = constrain(server.arg("v").toInt(), -10, 10);
-    if (perfis[perfilAtual].tempAlvo + v > 85) v = (int)(85 - perfis[perfilAtual].tempAlvo);
+    int maxT = 0, minT = 255;
+    for (int k = 0; k < perfis[perfilAtual].n; k++) { int tv = perfis[perfilAtual].st[k].temp; if (tv > maxT) maxT = tv; if (tv < minT) minT = tv; }
+    if (maxT + v > 85) v = 85 - maxT;
+    if (minT + v < 20) v = 20 - minT;
     cyc.offset = v;
     addEv(0, false, "Alvo ajustado para %.0f°C", cyc.target());
   } else if (a == "ai") {
@@ -876,13 +924,65 @@ void tratarComando() {
     pid.kp = 0.15f; pid.ki = 0.0003f; pid.kd = 0.0f; pid.reset(); salvarModelo();
     addEv(0, false, "PID voltou aos valores padrao");
   } else if (a == "tune") {
-    if (!cyc.running() || cyc.paused || cyc.ph != fc::PH_HOLD) { respErro(409, "Inicie a secagem e espere chegar na temperatura (patamar)"); return; }
-    float uss = (cyc.target() - cyc.tRef) / model.gain();
+    int alvo = server.arg("t").toInt();
+    if (alvo < 30 || alvo > 80) { respErro(400, "Temperatura de calibração: 30 a 80 °C"); return; }
+    if (cyc.running()) { respErro(409, "Pare a secagem antes de calibrar"); return; }
+    if (falhaSensor || dsCount < 2) { respErro(409, "Sensores com falha: não é seguro aquecer"); return; }
+    if (alvo < t1 - 2) { respErro(409, "A câmara está mais quente que o alvo: espere esfriar"); return; }
+    calRef = (t1 > 35.0f) ? ambSalvo : t1;
+    float uss = (alvo - calRef) / model.gain();
     tuneFalhou = false;
-    tune.begin(cyc.target(), fc::clampf(2.0f * uss, 0.3f, 1.0f));
-    addEv(0, false, "Autoajuste do PID iniciado (leva de 20 min a 2 h)");
+    perfilAtual = 0;
+    model.have = false; pid.reset(); ctl.reset(); hCount = 0; hHead = 0;
+    tune.begin((float)alvo, fc::clampf(2.0f * uss, 0.3f, 1.0f));
+    addEv(0, false, "Calibração do PID iniciada em %d°C (20 min a 3 h)", alvo);
+  } else if (a == "prof") {
+    int id = server.arg("id").toInt();
+    String nome = server.arg("name"), lista = server.arg("s");
+    int cool = server.arg("cool").toInt();
+    nome.trim();
+    if (id < 0 || id >= nPerfis || (id == 0 && nPerfis >= PERF_MAX)) { respErro(400, id == 0 ? "Limite de 10 perfis" : "Perfil inválido"); return; }
+    if (cyc.running() && id == perfilAtual) { respErro(409, "Pare a secagem para editar este perfil"); return; }
+    if (nome.length() < 1 || nome.length() > 13) { respErro(400, "Nome de 1 a 13 caracteres"); return; }
+    for (unsigned i = 0; i < nome.length(); i++) { char c = nome[i]; if (!(isalnum((unsigned char)c) || c == ' ' || c == '+' || c == '-' || c == '_')) { respErro(400, "Nome: use letras sem acento, números, espaço + - _"); return; } }
+    if (cool < 0 || cool > 120) { respErro(400, "Resfriamento: 0 a 120 min"); return; }
+    Perfil np; memset(&np, 0, sizeof(np));
+    strlcpy(np.nome, nome.c_str(), sizeof(np.nome));
+    np.cool = cool;
+    int pos = 0;
+    while (pos < (int)lista.length() && np.n < 6) {
+      int fim = lista.indexOf(';', pos); if (fim < 0) fim = lista.length();
+      String it = lista.substring(pos, fim);
+      int c1 = it.indexOf(','), c2 = it.indexOf(',', c1 + 1);
+      if (c1 < 0 || c2 < 0) { respErro(400, "Etapa inválida"); return; }
+      int t = it.substring(0, c1).toInt(), d = it.substring(c1 + 1, c2).toInt(), h = it.substring(c2 + 1).toInt();
+      if (t < 20 || t > 85) { respErro(400, "Temperatura da etapa: 20 a 85 °C"); return; }
+      if (d < 1 || d > 1440) { respErro(400, "Tempo da etapa: 1 a 1440 min"); return; }
+      if (h < 0 || h > 95) { respErro(400, "Umidade da etapa: 0 (sem regra) a 95 %"); return; }
+      np.st[np.n].temp = t; np.st[np.n].dur = d; np.st[np.n].hum = h; np.n++;
+      pos = fim + 1;
+    }
+    if (np.n < 1) { respErro(400, "Inclua ao menos uma etapa"); return; }
+    if (id == 0) id = nPerfis++;
+    perfis[id] = np;
+    salvarPerfis();
+    addEv(1, false, "Perfil %s salvo (%d etapa%s)", np.nome, np.n, np.n > 1 ? "s" : "");
+  } else if (a == "profdel") {
+    int id = server.arg("id").toInt();
+    if (id < 1 || id >= nPerfis) { respErro(400, "Perfil inválido"); return; }
+    if (cyc.running()) { respErro(409, "Pare a secagem antes de apagar perfis"); return; }
+    if (nPerfis <= 2) { respErro(409, "Mantenha ao menos um perfil"); return; }
+    for (int i = id; i < nPerfis - 1; i++) perfis[i] = perfis[i + 1];
+    nPerfis--; memset(&perfis[nPerfis], 0, sizeof(Perfil));
+    perfilAtual = 0;
+    salvarPerfis();
+    addEv(0, false, "Perfil apagado");
+  } else if (a == "profreset") {
+    if (cyc.running()) { respErro(409, "Pare a secagem antes"); return; }
+    perfisPadrao(); perfilAtual = 0; salvarPerfis();
+    addEv(0, false, "Perfis padrão restaurados");
   } else if (a == "tuneoff") {
-    tune.abort(); addEv(0, false, "Autoajuste cancelado");
+    tune.abort(); addEv(0, false, "Calibração do PID cancelada");
   } else if (a == "resetai") {
     model.reset(); ciclosAprendidos = 0; ctl.reset(); salvarModelo();
     addEv(0, false, "Aprendizado apagado");
@@ -956,6 +1056,7 @@ void setup() {
   u8g2.sendBuffer();
   delay(2000);
 
+  carregarPerfis();
   carregarPrefs();
 
   Serial.print("I2C encontrados:");
