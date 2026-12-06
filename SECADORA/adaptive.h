@@ -91,6 +91,73 @@ struct Controller {
   }
 };
 
+
+// ---------- PID manual (calibravel pelo painel) ----------
+// u = Kp*erro + integral + Kd*derivada   (u de 0 a 1; erro em C; Ki em 1/(C*s); Kd em s/C)
+struct Pid {
+  float kp = 0.15f, ki = 0.0003f, kd = 0.0f;
+  float integ = 0, prev = 0, dF = 0;
+  float pT = 0, iT = 0, dT = 0;               // parcelas do ultimo calculo (para mostrar no painel)
+  bool have = false;
+  void reset() { integ = 0; dF = 0; have = false; pT = iT = dT = 0; }
+  float step(float sp, float T, float dt) {
+    float e = sp - T;
+    if (have && dt > 0) dF += 0.3f * ((-(T - prev) / dt) - dF);   // derivada sobre a medida, filtrada
+    prev = T; have = true;
+    pT = kp * e; dT = kd * dF;
+    float u = clampf(pT + integ + dT, 0.0f, 1.0f);
+    bool satura = (u >= 1.0f && e > 0) || (u <= 0.0f && e < 0);
+    if (!satura && fabsf(e) < 5.0f) integ += ki * e * dt;          // integra so perto do alvo e sem saturar
+    integ = clampf(integ, -0.3f, 1.0f);
+    iT = integ;
+    return clampf(pT + integ + dT, 0.0f, 1.0f);
+  }
+};
+
+// ---------- autoajuste por rele (Astrom-Hagglund) ----------
+// Liga/desliga o aquecedor em torno do alvo, mede o periodo e a amplitude da oscilacao e calcula Kp, Ki, Kd (Tyreus-Luyben: pouco ultrapasso).
+struct AutoTune {
+  static const int NEED = 4;
+  bool active = false, done = false, failed = false;
+  float sp = 0, uHigh = 0.6f, h = 0.5f;
+  bool high = true;
+  float tmax = -1e9f, tmin = 1e9f, tSw = 0, el = 0;
+  int cyc = 0, cnt = 0;
+  float sumP = 0, sumA = 0;
+  float Ku = 0, Pu = 0, kp = 0, ki = 0, kd = 0;
+  void begin(float setp, float uh) { *this = AutoTune(); active = true; sp = setp; uHigh = uh; }
+  void abort() { active = false; }
+  void finish() {
+    float P = sumP / cnt, A = sumA / cnt, d = uHigh / 2.0f;
+    float a2 = A * A - h * h;
+    active = false;
+    if (a2 < 0.01f || P < 60.0f) { failed = true; return; }
+    Ku = 4.0f * d / (3.14159265f * sqrtf(a2));
+    Pu = P;
+    kp = Ku / 2.2f;
+    ki = kp / (2.2f * Pu);
+    kd = kp * Pu / 6.3f;
+    done = true;
+  }
+  float step(float T, float dt) {
+    el += dt;
+    if (el > 3 * 3600.0f) { active = false; failed = true; return 0; }
+    if (T > tmax) tmax = T;
+    if (T < tmin) tmin = T;
+    if (high && T > sp + h) high = false;
+    else if (!high && T < sp - h) {
+      high = true;
+      if (tSw > 0) {
+        cyc++;
+        if (cyc >= 2) { sumP += el - tSw; sumA += (tmax - tmin) / 2.0f; cnt++; }   // descarta o 1o ciclo (transitorio)
+      }
+      tSw = el; tmax = -1e9f; tmin = 1e9f;
+      if (cnt >= NEED) finish();
+    }
+    return active ? (high ? uHigh : 0.0f) : 0.0f;
+  }
+};
+
 // ---------- tendencia da umidade absoluta ----------
 struct HumTrend {
   static const int N = 48;
