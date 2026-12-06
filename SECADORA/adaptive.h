@@ -141,7 +141,7 @@ struct AutoTune {
   }
   float step(float T, float dt) {
     el += dt;
-    if (el > 3 * 3600.0f) { active = false; failed = true; return 0; }
+    if (el > 4 * 3600.0f) { active = false; failed = true; return 0; }
     if (T > tmax) tmax = T;
     if (T < tmin) tmin = T;
     if (high && T > sp + h) high = false;
@@ -174,60 +174,73 @@ struct HumTrend {
   }
 };
 
-// ---------- ciclo de secagem ----------
+// ---------- ciclo de secagem (varias etapas) ----------
 enum Phase : uint8_t { PH_IDLE = 0, PH_HEAT = 1, PH_HOLD = 2, PH_COOL = 3, PH_DONE = 4 };
 enum EndReason : uint8_t { END_TIME = 0, END_HUMIDITY = 1, END_STOPPED = 2 };
 
-struct CycleCfg { float target; int rampMin, holdMin, coolMin; };
+// Etapa: vai para 'temp' C, fica ate 'durMin' minutos (contados depois de chegar na temperatura)
+// e, se humMax > 0, passa para a proxima etapa antes quando a umidade ficar <= humMax %.
+struct StepCfg { float temp; int durMin; float humMax; };
+struct CycleCfg { int n; StepCfg st[6]; int coolMin; };
 
 struct Cycle {
   Phase ph = PH_IDLE;
-  bool paused = false, stall = false, earlyEnd = false, extended = false;
-  CycleCfg cfg{0, 0, 0, 0};
-  float tRef = 25, offset = 0;
-  float heatSec = 0, holdSec = 0, coolSec = 0, totalSec = 0, holdExtra = 0, stableSec = 0, tMax = 0;
+  bool paused = false, stall = false, earlyEnd = false, extended = false, dirUp = true, lastByHum = false, autoHum = false;
+  CycleCfg cfg{};
+  int step = 0;
+  float tRef = 25, offset = 0, spCur = 25;
+  float heatSec = 0, holdSec = 0, coolSec = 0, totalSec = 0, holdExtra = 0, stableSec = 0, humLowSec = 0, tMax = 0;
 
   void start(const CycleCfg& c, float T) {
     *this = Cycle();
-    cfg = c; tRef = T; ph = PH_HEAT; tMax = T;
+    cfg = c; tRef = T; spCur = T; ph = PH_HEAT; tMax = T;
+    dirUp = cfg.st[0].temp > T;
   }
   void stop() { ph = PH_IDLE; paused = false; }
   bool running() const { return ph == PH_HEAT || ph == PH_HOLD || ph == PH_COOL; }
-  float target() const { return cfg.target + offset; }
+  bool lastStep() const { return step >= cfg.n - 1; }
+  float target() const { return cfg.st[step].temp + offset; }
+  float setpoint() const { return (ph == PH_HEAT || ph == PH_HOLD) ? spCur : 0; }
 
-  float setpoint() const {
-    switch (ph) {
-      case PH_HEAT: {
-        float r = cfg.rampMin * 60.0f;
-        float f = r > 0 ? clampf(heatSec / r, 0.0f, 1.0f) : 1.0f;
-        return tRef + (target() - tRef) * f;
-      }
-      case PH_HOLD: return target();
-      default: return 0;
-    }
+  void endStep(bool byHum) {
+    lastByHum = byHum;
+    if (lastStep()) { if (byHum) earlyEnd = true; ph = PH_COOL; return; }
+    step++; ph = PH_HEAT;
+    heatSec = 0; holdSec = 0; stableSec = 0; humLowSec = 0; holdExtra = 0; stall = false;
+    dirUp = target() > spCur;
   }
 
-  // avanca o relogio do ciclo. O tempo do patamar so conta depois que a camara chegou na temperatura.
+  // avanca o relogio. O tempo de cada etapa so conta depois que a camara chegou na temperatura dela.
   void tick(float dt, float T, bool humOk, float rh, float ahSlope) {
     if (!running() || paused) return;
     totalSec += dt;
     if (T > tMax) tMax = T;
+    if (ph == PH_HEAT || ph == PH_HOLD) {            // o alvo "desliza" a 3 C/min ate o valor da etapa
+      float tg = target(), r = 3.0f / 60.0f * dt;
+      if (spCur < tg) spCur = fminf(tg, spCur + r); else spCur = fmaxf(tg, spCur - r);
+    }
     if (ph == PH_HEAT) {
       heatSec += dt;
-      if (T >= target() - 1.5f) { ph = PH_HOLD; stableSec = 0; }
-      else if (heatSec > 9000.0f) stall = true;                 // 2h30 sem chegar: algo errado
+      bool reached = dirUp ? (T >= target() - 1.5f) : (T <= target() + 1.5f);
+      if (reached || (!dirUp && heatSec > 2700.0f)) { ph = PH_HOLD; holdSec = 0; stableSec = 0; humLowSec = 0; }
+      else if (dirUp && heatSec > 9000.0f) stall = true;       // 2h30 sem chegar: algo errado
     } else if (ph == PH_HOLD) {
       holdSec += dt;
-      float planned = cfg.holdMin * 60.0f + holdExtra;
-      bool stable = humOk && !isnan(ahSlope) && fabsf(ahSlope) < 0.01f && rh < 30.0f;
-      stableSec = stable ? stableSec + dt : 0;
-      if (humOk && stableSec >= 900.0f && holdSec >= 0.5f * cfg.holdMin * 60.0f) {
-        earlyEnd = true; ph = PH_COOL; return;                  // umidade parou de cair: filamento seco
+      const StepCfg& s = cfg.st[step];
+      bool last = lastStep();
+      if (s.humMax > 0) {
+        if (humOk && rh <= s.humMax) humLowSec += dt; else humLowSec = 0;
+        if (humLowSec >= 120.0f && holdSec >= 300.0f) { endStep(true); return; }
+      } else if (last && autoHum) {                              // ultima etapa sem regra: a IA decide pela tendencia da umidade (so com a IA ligada)
+        bool stable = humOk && !isnan(ahSlope) && fabsf(ahSlope) < 0.01f && rh < 30.0f;
+        stableSec = stable ? stableSec + dt : 0;
+        if (humOk && stableSec >= 900.0f && holdSec >= 0.5f * s.durMin * 60.0f) { earlyEnd = true; lastByHum = true; ph = PH_COOL; return; }
       }
+      float planned = s.durMin * 60.0f + (last ? holdExtra : 0);
       if (holdSec >= planned) {
         bool aindaSeca = humOk && !isnan(ahSlope) && ahSlope < -0.01f && rh > 30.0f;
-        if (aindaSeca && holdExtra < 3600.0f) { holdExtra += 600.0f; extended = true; }
-        else ph = PH_COOL;
+        if (last && autoHum && s.humMax <= 0 && aindaSeca && holdExtra < 3600.0f) { holdExtra += 600.0f; extended = true; }
+        else endStep(false);
       }
     } else if (ph == PH_COOL) {
       coolSec += dt;
@@ -235,20 +248,26 @@ struct Cycle {
     }
   }
 
-  float plannedTotalSec() const { return (cfg.rampMin + cfg.holdMin + cfg.coolMin) * 60.0f + holdExtra; }
+  float plannedTotalSec() const {
+    float t = cfg.coolMin * 60.0f;
+    for (int k = 0; k < cfg.n; k++) t += 900.0f + cfg.st[k].durMin * 60.0f;
+    return t;
+  }
 
-  // tempo restante estimado (s); usa o modelo para estimar quanto falta aquecer
+  // tempo restante estimado (s)
   float etaSec(float T, const ThermalModel& m) const {
     float cool = cfg.coolMin * 60.0f;
     if (ph == PH_COOL) return fmaxf(0, cool - coolSec);
-    float hold = fmaxf(0, cfg.holdMin * 60.0f + holdExtra - holdSec);
-    if (ph == PH_HOLD) return hold + cool;
-    if (ph != PH_HEAT) return 0;
+    if (ph != PH_HEAT && ph != PH_HOLD) return 0;
+    float rest = 0;
+    for (int k = step + 1; k < cfg.n; k++) rest += 900.0f + cfg.st[k].durMin * 60.0f;
+    const StepCfg& s = cfg.st[step];
+    if (ph == PH_HOLD) return fmaxf(0, s.durMin * 60.0f + (lastStep() ? holdExtra : 0) - holdSec) + rest + cool;
+    float tg = target(), heat;
     float tss = tRef + m.gain();
-    float heat;
-    if (tss > target() + 2.0f && T < target() - 1.5f) heat = logf((tss - T) / (tss - target() + 1.5f)) / m.a() * 1.15f;
-    else heat = 7200.0f;
-    return clampf(heat, 0, 14400.0f) + hold + cool;
+    if (dirUp && tss > tg + 2.0f && T < tg - 1.5f) heat = logf((tss - T) / (tss - tg + 1.5f)) / m.a() * 1.15f;
+    else heat = dirUp ? 7200.0f : 900.0f;
+    return clampf(heat, 0, 14400.0f) + s.durMin * 60.0f + rest + cool;
   }
 };
 
