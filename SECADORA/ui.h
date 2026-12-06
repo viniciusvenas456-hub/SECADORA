@@ -122,6 +122,7 @@ canvas{width:100%;display:block;touch-action:pan-y}
 .wa b{display:block;color:#7df0a8;font-size:14px}
 .wa span.c{display:inline-block;margin-top:6px;background:var(--cyan);color:#022;border-radius:99px;padding:4px 14px;font-weight:700;font-size:14px}
 .tbl{width:100%;border-collapse:collapse;font-size:14px}.tbl td{padding:9px 6px;border-bottom:1px solid var(--line)}.tbl td:last-child{text-align:right;color:var(--cyan);font-weight:600}
+.stp{display:grid;grid-template-columns:24px 1fr 1fr 1.6fr 44px;gap:10px;align-items:end;margin:10px 0}.stp label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:var(--m)}.stp label small{opacity:.8}.stp b{align-self:center;color:var(--cyan)}@media(max-width:760px){.stp{grid-template-columns:20px 1fr 1fr 44px}.stp label:nth-of-type(3){grid-column:2/4}}
 .pgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:14px}
 .pc{cursor:pointer;position:relative;overflow:hidden}.pc.sel{border-color:#6db0ff;box-shadow:0 0 22px rgba(47,123,255,.55)}
 .pc .nm{font-size:22px;font-weight:700}.pc .sp{width:84px;position:absolute;right:8px;top:8px}
@@ -204,8 +205,8 @@ input{background:var(--chip);border:1px solid var(--line);color:var(--t);border-
 </section>
 
 <section class="page" id="pg-graf"><div class="card"><div class="chart-h"><h3 id="hGraf"></h3><div class="leg"><span><i style="background:var(--cyan)"></i>Temperatura</span><span><i style="background:var(--orange)"></i>Setpoint</span><span><i style="background:var(--purple)"></i>Umidade</span><span class="live">Ao Vivo</span></div></div><canvas id="c2"></canvas></div></section>
-<section class="page" id="pg-perf"><div class="pgrid" id="pGrid"></div><p class="t">Toque num perfil para selecioná-lo e use <b>Iniciar Secagem</b>. O tempo do patamar só começa a contar quando a câmara chega na temperatura.</p>
- <div style="max-width:320px"><button class="btn go" id="bGo2" style="width:100%"></button></div></section>
+<section class="page" id="pg-perf"><div class="pgrid" id="pGrid"></div><p class="t">Toque num perfil para selecioná-lo, edite abaixo e use <b>Iniciar Secagem</b>. Tudo fica salvo na placa.</p>
+ <div style="max-width:320px;margin-bottom:14px"><button class="btn go" id="bGo2" style="width:100%"></button></div><div id="edBox"></div></section>
 <section class="page" id="pg-ia"><div class="card" id="iaBox"></div></section>
 <section class="page" id="pg-pid">
  <div class="card"><h3 id="hPid"></h3>
@@ -224,8 +225,9 @@ input{background:var(--chip);border:1px solid var(--line);color:var(--t);border-
   <div class="card"><h3>Ao vivo</h3><div class="kpis" style="grid-template-columns:1fr 1fr"><div class="kpi"><b id="lT">--</b><span>temperatura</span></div><div class="kpi"><b id="lS">--</b><span>alvo</span></div><div class="kpi"><b id="lE">--</b><span>erro</span></div><div class="kpi"><b id="lU">--</b><span>saída do aquecedor</span></div></div>
    <table class="tbl"><tr><td>Parcela P</td><td id="lP">--</td></tr><tr><td>Parcela I</td><td id="lI">--</td></tr><tr><td>Parcela D</td><td id="lD">--</td></tr></table>
    <p class="t" id="lMode"></p></div>
-  <div class="card"><h3>Autoajuste</h3><p class="t">A placa liga e desliga o aquecedor em torno do alvo, mede a oscilação e calcula Kp, Ki e Kd sozinha. Só funciona com a secagem rodando e já no patamar (temperatura atingida). A temperatura vai oscilar cerca de ±1 °C durante o teste.</p>
-   <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn go" id="tGo" style="min-height:48px;font-size:15px">Iniciar autoajuste</button><button class="btn stop" id="tStop" style="min-height:48px;font-size:15px">Cancelar</button></div>
+  <div class="card"><h3>Calibração automática</h3><p class="t">Informe a temperatura (ex.: 60 °C). A placa aquece sozinha até ela, liga e desliga o aquecedor em torno do alvo, mede a oscilação e calcula Kp, Ki e Kd. Não precisa de perfil, mas a secagem tem que estar parada. Depois você inicia o perfil e ele já usa esses ganhos (modo PID).</p>
+   <div class="fld">Temperatura da calibração (30 a 80 °C)<input id="tTemp" type="number" min="30" max="80" value="60"></div>
+   <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn go" id="tGo" style="min-height:48px;font-size:15px">Iniciar calibração</button><button class="btn stop" id="tStop" style="min-height:48px;font-size:15px">Cancelar</button></div>
    <p class="t" id="tSt"></p></div>
  </div></div></section>
 <section class="page" id="pg-diag"><div class="card"><h3 id="hDiag"></h3><table class="tbl" id="diagT"></table></div></section>
@@ -263,9 +265,11 @@ moon:'<path d="M20 14A8 8 0 1 1 10 4a6.5 6.5 0 0 0 10 10z"/>',
 cal:'<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16 3v4"/>'};
 const ic=(n,sw,full)=>`<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="${sw||1.8}" stroke-linecap="round" stroke-linejoin="round"${full?' style="width:100%;height:100%"':''}>${IC[n]}</svg>`;
 const COL={PLA:'#34d399',PETG:'#3b82f6',ASA:'#f59e0b',ABS:'#ef4444',TPU:'#a78bfa',Nylon:'#22d3ee'};
-function spool(c,w){return `<svg viewBox="0 0 120 120" width="${w||120}" height="${w||120}"><defs><linearGradient id="sg${c.slice(1)}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${c}"/><stop offset="1" stop-color="#0a1230"/></linearGradient></defs><ellipse cx="60" cy="62" rx="40" ry="46" fill="#0d1a3d" stroke="#6ea0ff" stroke-opacity=".5"/><ellipse cx="54" cy="60" rx="34" ry="42" fill="url(#sg${c.slice(1)})"/><ellipse cx="54" cy="60" rx="30" ry="38" fill="none" stroke="#fff" stroke-opacity=".18"/><ellipse cx="54" cy="60" rx="22" ry="28" fill="none" stroke="#fff" stroke-opacity=".18"/><ellipse cx="54" cy="60" rx="14" ry="18" fill="#08122e" stroke="#6ea0ff" stroke-opacity=".6"/><ellipse cx="54" cy="60" rx="5" ry="7" fill="#020617"/></svg>`}
+let spN=0;function spool(c,w){const id='sg'+(spN++);return `<svg viewBox="0 0 120 120" width="${w||120}" height="${w||120}"><defs><linearGradient id="${id}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${c}"/><stop offset="1" stop-color="#0a1230"/></linearGradient></defs><ellipse cx="60" cy="62" rx="40" ry="46" fill="#0d1a3d" stroke="#6ea0ff" stroke-opacity=".5"/><ellipse cx="54" cy="60" rx="34" ry="42" fill="url(#${id})"/><ellipse cx="54" cy="60" rx="30" ry="38" fill="none" stroke="#fff" stroke-opacity=".18"/><ellipse cx="54" cy="60" rx="22" ry="28" fill="none" stroke="#fff" stroke-opacity=".18"/><ellipse cx="54" cy="60" rx="14" ry="18" fill="#08122e" stroke="#6ea0ff" stroke-opacity=".6"/><ellipse cx="54" cy="60" rx="5" ry="7" fill="#020617"/></svg>`}
 const NAV=[['dash','home','Dashboard'],['graf','chart','Gráficos'],['perf','layers','Perfis'],['ia','brain','Inteligência'],['pid','gear','Calibração PID'],['diag','pulse','Diagnóstico'],['not','bell','Notificações'],['wa','chat','Avisos'],['hist','clock','Histórico'],['conf','gear','Configurações']];
-const PN={PLA:'PLA',PETG:'PETG',ASA:'ASA',ABS:'ABS',TPU:'TPU',Nylon:'Nylon'};
+const pTot=p=>(p.s.reduce((a,e)=>a+e[1],0)+p.c)*60;
+const pTemps=p=>p.s.map(e=>e[0]).join(' → ')+'°C';
+const pMaxT=p=>Math.max(...p.s.map(e=>e[0]));
 let S=null,H=null,PR=[],sel=2,page='dash',LOG=[],lastOk=0,hov=-1,hovCv=null,upAtRx=0,rxAt=0;
 
 const redraw=()=>['#c1','#c2','#c3'].forEach(q=>draw($(q)));
@@ -306,14 +310,14 @@ function pidLive(){const s=S,q=s.pid,ai=s.ai.on;
  $('#hPid').innerHTML=ic('gear')+'Calibração do PID';
  $('#mIA').className='btn'+(ai?' go':'');$('#mPID').className='btn'+(ai?'':' go');
  $('#lT').textContent=f1(s.t1)+'°C';$('#lS').textContent=s.sp>0?f1(s.sp)+'°C':'--';$('#lE').textContent=s.sp>0?(s.sp-s.t1).toFixed(2)+'°C':'--';$('#lU').textContent=Math.round(s.u)+'%';
- const on=!ai&&s.sp>0&&!q.at;$('#lP').textContent=on?q.p+'%':'--';$('#lI').textContent=on?q.i+'%':'--';$('#lD').textContent=on?q.d+'%':'--';
- $('#lMode').textContent=q.at?'Autoajuste em andamento: o PID está desligado durante o teste.':(ai?'IA adaptativa controlando: as parcelas P/I/D só aparecem em modo PID manual.':(s.sp>0?'PID manual controlando.':'Sem secagem em andamento.'));
- $('#tSt').textContent=q.at?'Oscilando… ciclo '+q.atc+' de '+q.atn+' medido.':(q.atf?'O último autoajuste falhou. Tente de novo já no patamar.':'');
+ const on=!ai&&s.sp>0&&!q.at&&s.ph>0;$('#lP').textContent=on?q.p+'%':'--';$('#lI').textContent=on?q.i+'%':'--';$('#lD').textContent=on?q.d+'%':'--';
+ $('#lMode').textContent=q.at?'Calibração em andamento: o aquecedor liga e desliga em torno de '+q.att+'°C.':(ai?'IA adaptativa controlando: as parcelas P/I/D só aparecem em modo PID manual.':(s.sp>0?'PID manual controlando.':'Sem secagem em andamento.'));
+ $('#tSt').textContent=q.at?(q.atp?'Medindo a oscilação: '+q.atc+' de '+q.atn+' ciclos. Isso leva de 20 min a 2 h.':'Aquecendo até '+q.att+'°C…'):(q.atf?'A última calibração falhou. Tente de novo.':'Pronto para calibrar.');
  $('#tGo').disabled=!!q.at;$('#tStop').disabled=!q.at}
 function pidInit(){$('#mIA').onclick=()=>cmd('ai','v=1');$('#mPID').onclick=()=>cmd('ai','v=0');
  $('#pApply').onclick=async()=>{const a=$('#pKp').value,b=$('#pKi').value,c=$('#pKd').value;if(await cmd('pid','kp='+a+'&ki='+b+'&kd='+c))pidFill()};
  $('#pDef').onclick=async()=>{if(await cmd('pidreset'))setTimeout(pidFill,700)};
- $('#tGo').onclick=()=>cmd('tune');$('#tStop').onclick=()=>cmd('tuneoff')}
+ $('#tGo').onclick=()=>cmd('tune','t='+(+$('#tTemp').value||0));$('#tStop').onclick=()=>cmd('tuneoff')}
 function theme(t){document.documentElement.dataset.theme=t;$('#thL').classList.toggle('on',t=='light');$('#thD').classList.toggle('on',t=='dark');try{localStorage.setItem('fcTheme',t)}catch(e){};redraw()}
 function clock(){const d=new Date();$('#clD').textContent=d.toLocaleDateString('pt-BR');$('#clT').textContent=d.toLocaleTimeString('pt-BR');
  if(Date.now()-lastOk>7000){$('#chOn').classList.add('off');$('#onTxt').textContent='Offline'}}
@@ -355,10 +359,10 @@ function render(){const s=S;
  const pl=PR.find(x=>x.id==(s.pid||sel));
  $('#pNm').textContent=s.pid>0?s.nome:(pl?pl.n:'--');
  const p2=s.pid>0?PR.find(x=>x.id==s.pid):pl;
- $('#pSub').textContent=p2?Math.round(p2.t+(s.pid>0?s.tgt-p2.t:0))+'°C · '+fd((p2.r+p2.h+p2.c)*60):'--';
+ $('#pSub').textContent=p2?(s.pid>0&&s.sn>1?'Etapa '+s.st+'/'+s.sn+' · '+Math.round(s.tgt)+'°C'+(s.hl?' · até '+s.hl+'% UR':''):pTemps(p2)+' · '+fd(pTot(p2))):'--';
  const colr=COL[(p2&&p2.n)||'PETG']||'#3b82f6';$('#spoolBig').innerHTML=spool(colr,140);
  const run=s.ph>0;
- $('#pTm').innerHTML=ic('clock')+`<div><div style="font-weight:700">${run?'Tempo Decorrido':'Tempo previsto'}</div><div style="font-size:19px">${run?fd(s.el)+' / '+fd(s.tot):fd(p2?(p2.r+p2.h+p2.c)*60:0)}${run&&s.eta>=0&&s.ph<4?` <small style="color:var(--m)">· restam ${fd(s.eta)}</small>`:''}</div></div>`;
+ $('#pTm').innerHTML=ic('clock')+`<div><div style="font-weight:700">${run?'Tempo Decorrido':'Tempo previsto'}</div><div style="font-size:19px">${run?fd(s.el)+' / '+fd(s.tot):fd(p2?pTot(p2):0)}${run&&s.eta>=0&&s.ph<4?` <small style="color:var(--m)">· restam ${fd(s.eta)}</small>`:''}</div></div>`;
  $('#bP').style.width=s.prog+'%';$('#pPct').textContent=Math.round(s.prog)+'%';
  const ai=s.ai,pill=$('#aiPill');pill.className='pill'+(ai.on?'':' off');pill.innerHTML=(ai.on?ic('check',3)+'Ativa':'Desligada');
  $('#aiTxt').textContent=ai.on?(ai.conf<60?'Aprendendo a resposta térmica da sua secadora…':'Analisando a resposta térmica e ajustando o processo…'):'Modo clássico: controle proporcional simples.';
@@ -375,9 +379,30 @@ function render(){const s=S;
  $('#waDot').style.display=s.wa?'block':'none';
  if(page=='ia')buildIA();if(page=='diag')buildDiag();
  pidLive();if(page=='dash'||page=='graf'||page=='pid'){redraw()}}
+let ED=null;
 function buildPerf(){const g=$('#pGrid');if(!PR.length)return;
- g.innerHTML=PR.map(p=>`<div class="card pc ${p.id==sel?'sel':''}" data-i="${p.id}"><div class="sp">${spool(COL[p.n]||'#3b82f6',84)}</div><div class="nm">${p.n}</div><ul><li>Alvo: <b>${p.t}°C</b></li><li>Rampa: ${p.r} min</li><li>Patamar: ${fd(p.h*60)}</li><li>Resfriamento: ${p.c} min</li></ul></div>`).join('');
- g.querySelectorAll('.pc').forEach(c=>c.onclick=()=>{sel=+c.dataset.i;buildPerf();if(S)render()})}
+ g.innerHTML=PR.map(p=>`<div class="card pc ${p.id==sel?'sel':''}" data-i="${p.id}"><div class="sp">${spool(COL[p.n]||'#3b82f6',84)}</div><div class="nm">${p.n}</div><ul><li><b>${pTemps(p)}</b></li><li>${p.s.length} etapa${p.s.length>1?'s':''} · ${fd(pTot(p))}</li><li>Resfriar: ${p.c} min</li></ul></div>`).join('')+`<div class="card pc" id="pNew" style="display:flex;align-items:center;justify-content:center;min-height:120px;font-weight:700;color:var(--cyan)">+ Novo perfil</div>`;
+ g.querySelectorAll('.pc[data-i]').forEach(c=>c.onclick=()=>{sel=+c.dataset.i;const p=PR.find(x=>x.id==sel);ED=JSON.parse(JSON.stringify(p));buildPerf();buildEd();if(S)render()});
+ $('#pNew').onclick=()=>{ED={id:0,n:'Meu perfil',c:15,s:[[40,60,0],[60,180,0]]};buildPerf();buildEd()};
+ if(!ED){const p=PR.find(x=>x.id==sel)||PR[0];if(p){ED=JSON.parse(JSON.stringify(p))}}buildEd()}
+function buildEd(){const box=$('#edBox');if(!ED){box.innerHTML='';return}
+ const rows=ED.s.map((e,i)=>`<div class="stp"><b>${i+1}</b><label>Temperatura (°C)<input type="number" min="20" max="85" value="${e[0]}" data-i="${i}" data-k="0"></label><label>Tempo (min)<input type="number" min="1" max="1440" value="${e[1]}" data-i="${i}" data-k="1"></label><label>Passar à próxima quando UR ≤ (%) <small>0 = só pelo tempo</small><input type="number" min="0" max="95" value="${e[2]}" data-i="${i}" data-k="2"></label><button class="btn" style="min-height:40px;width:44px;font-size:18px" data-del="${i}" ${ED.s.length<2?'disabled':''}>×</button></div>`).join('');
+ box.innerHTML=`<div class="card"><h3>${ic('layers')}${ED.id?'Editar perfil':'Novo perfil'}</h3>
+  <div class="fld">Nome (até 13 caracteres, sem acento)<input id="edN" maxlength="13" value="${ED.n}"></div>
+  <p class="t">Cada etapa sobe (ou desce) até a temperatura, e <b>o tempo só conta depois de chegar nela</b>. Se você definir uma umidade, a etapa termina antes quando a umidade ficar nesse valor ou menos (precisa do sensor de umidade; o tempo vira o limite máximo).</p>
+  ${rows}
+  <div style="display:flex;gap:10px;flex-wrap:wrap;margin:8px 0"><button class="btn" id="edAdd" style="min-height:44px;font-size:14px" ${ED.s.length>=6?'disabled':''}>+ Etapa</button><div class="fld" style="flex-direction:row;align-items:center;gap:8px;margin:0">Resfriamento final (min)<input id="edC" type="number" min="0" max="120" value="${ED.c}" style="width:90px"></div></div>
+  <p class="t">Resumo: ${pTemps(ED)} · ${fd(pTot(ED))} no máximo (sem contar o tempo de subir a temperatura).</p>
+  <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn go" id="edSave" style="min-height:48px;font-size:15px">Salvar perfil</button>${ED.id?'<button class="btn stop" id="edDel" style="min-height:48px;font-size:15px">Apagar</button>':''}<button class="btn" id="edRst" style="min-height:48px;font-size:15px">Restaurar padrões</button></div></div>`;
+ box.querySelectorAll('input[data-k]').forEach(i=>i.oninput=()=>{ED.s[+i.dataset.i][+i.dataset.k]=Math.round(+i.value||0)});
+ box.querySelectorAll('[data-del]').forEach(b=>b.onclick=()=>{ED.s.splice(+b.dataset.del,1);buildEd()});
+ $('#edAdd').onclick=()=>{const l=ED.s[ED.s.length-1];ED.s.push([l[0],60,0]);buildEd()};
+ $('#edN').oninput=e=>ED.n=e.target.value;$('#edC').oninput=e=>ED.c=Math.round(+e.target.value||0);
+ $('#edSave').onclick=async()=>{const q='id='+ED.id+'&name='+encodeURIComponent(ED.n)+'&cool='+ED.c+'&s='+encodeURIComponent(ED.s.map(e=>e.join(',')).join(';'));
+  if(await cmd('prof',q)){await reloadProf(ED.id?ED.id:-1)}};
+ if($('#edDel'))$('#edDel').onclick=async()=>{if(confirm('Apagar o perfil '+ED.n+'?')&&await cmd('profdel','id='+ED.id)){ED=null;sel=1;await reloadProf(1)}};
+ $('#edRst').onclick=async()=>{if(confirm('Voltar aos 6 perfis padrão? Seus perfis personalizados serão apagados.')&&await cmd('profreset')){ED=null;sel=1;await reloadProf(1)}}}
+async function reloadProf(want){try{const r=await fetch('/profiles');PR=await r.json();if(want==-1)want=PR[PR.length-1].id;sel=want;const p=PR.find(x=>x.id==sel)||PR[0];sel=p.id;ED=JSON.parse(JSON.stringify(p));buildPerf();render()}catch(e){}}
 function buildIA(){if(!S)return;const a=S.ai;
  $('#iaBox').innerHTML=`<h3>${ic('brain')}Inteligência Adaptativa</h3>
  <p class="t">Não é um chatbot: é um <b>controle adaptativo</b> que roda dentro da própria placa. Ele aprende a física da <i>sua</i> secadora (quanto ela perde calor, quanto o aquecedor entrega) e usa isso para chegar na temperatura sem ultrapassar, segurar o alvo com o mínimo de oscilação e estimar o tempo restante.</p>
@@ -390,11 +415,11 @@ function buildDiag(){if(!S)return;const s=S,r=(a,b)=>`<tr><td>${a}</td><td>${b}<
 async function loadLog(){try{const r=await fetch('/log');LOG=await r.json();const R=['tempo','umidade estável','parada manual'];
  $('#logL').innerHTML=LOG.length?LOG.map(l=>{const p=PR.find(x=>x.id==l[0]);return `<div class="ev"><div class="i l${l[1]==2?2:1}">${ic(l[1]==2?'stop':'check')}</div><div class="x">${p?p.n:'Perfil '+l[0]}<small>${fd(l[2]*60)} · máx ${(l[3]/10).toFixed(1)}°C · fim por ${R[l[1]]||'?'}</small></div></div>`}).join(''):'<div class="empty">Nenhuma secagem concluída ainda.</div>'}catch(e){}}
 function adjModal(){if(!S||S.ph==0||S.ph>3){toast('Inicie uma secagem para ajustar',1);return}
- let off=Math.round(S.tgt-(PR.find(x=>x.id==S.pid)||{t:S.tgt}).t);
- const show=()=>{modal(`<h3>Ajustes de Temperatura</h3><p class="t">Ajuste fino do alvo desta secagem (−10 a +10 °C). Respeite o limite do material.</p><div class="adj"><button class="btn" id="aM">−</button><b id="aV"></b><button class="btn" id="aP">+</button></div><div style="display:flex;gap:10px"><button class="btn" style="flex:1;min-height:50px" onclick="closeM()">Cancelar</button><button class="btn go" style="flex:1;min-height:50px" id="aOk">Aplicar</button></div>`);
-  const upd=()=>$('#aV').textContent=Math.round((PR.find(x=>x.id==S.pid)||{t:S.tgt}).t+off)+'°C';upd();
-  $('#aM').onclick=()=>{off=Math.max(-10,off-1);upd()};$('#aP').onclick=()=>{off=Math.min(10,off+1);upd()};
-  $('#aOk').onclick=async()=>{if(await cmd('adj','v='+off))closeM()}};show()}
+ let off=S.off||0;const base=S.tgt-(S.off||0);
+ modal(`<h3>Ajustes de Temperatura</h3><p class="t">Ajuste fino de todas as etapas desta secagem (−10 a +10 °C).</p><div class="adj"><button class="btn" id="aM">−</button><b id="aV"></b><button class="btn" id="aP">+</button></div><div style="display:flex;gap:10px"><button class="btn" style="flex:1;min-height:50px" onclick="closeM()">Cancelar</button><button class="btn go" style="flex:1;min-height:50px" id="aOk">Aplicar</button></div>`);
+ const upd=()=>$('#aV').textContent=(off>0?'+':'')+off+'°C';upd();
+ $('#aM').onclick=()=>{off=Math.max(-10,off-1);upd()};$('#aP').onclick=()=>{off=Math.min(10,off+1);upd()};
+ $('#aOk').onclick=async()=>{if(await cmd('adj','v='+off))closeM()}}
 function moreModal(){modal(`<h3>Mais Opções</h3><p class="t">Wi-Fi é configurado pela porta USB no site de instalação.</p><div class="list"><button class="btn" style="min-height:50px;font-size:15px" onclick="closeM();go('ia')">Inteligência e aprendizado</button><button class="btn" style="min-height:50px;font-size:15px" onclick="closeM();go('diag')">Diagnóstico</button><button class="btn" style="min-height:50px;font-size:15px" onclick="closeM();go('conf')">Configurações / WhatsApp</button><button class="btn" style="min-height:50px;font-size:15px" onclick="if(confirm('Reiniciar a placa?')){cmd('reboot');closeM()}">Reiniciar placa</button><button class="btn" style="min-height:50px;font-size:15px" onclick="closeM()">Fechar</button></div>`)}
 function buildConf(){if(!S)return;const s=S;
  const INF={1:['WhatsApp (CallMeBot)','Telefone com DDI (ex.: +5571999999999)','Chave (apikey)','Serviço gratuito e às vezes lento. Ative seu número em callmebot.com/blog/free-api-whatsapp-messages e receba a chave no WhatsApp.'],
