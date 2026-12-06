@@ -73,7 +73,7 @@ h1{margin:0;font-size:28px;letter-spacing:-.3px}
 .live:before{content:"";width:10px;height:10px;border-radius:50%;background:var(--green);box-shadow:0 0 8px var(--green);animation:pl 1.6s infinite}
 @keyframes pl{50%{opacity:.35}}
 canvas{width:100%;display:block;touch-action:pan-y}
-#c1{height:236px}#c2{height:440px}
+#c1{height:236px}#c2{height:440px}#c3{height:260px}
 .ai{display:flex;gap:10px;position:relative;overflow:hidden}
 .ai .l{flex:1;min-width:0}
 .pill{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--green);color:#cffbe9;background:rgba(5,60,45,.6);padding:5px 13px;border-radius:99px;font-weight:700;cursor:pointer;float:right}
@@ -207,6 +207,27 @@ input{background:var(--chip);border:1px solid var(--line);color:var(--t);border-
 <section class="page" id="pg-perf"><div class="pgrid" id="pGrid"></div><p class="t">Toque num perfil para selecioná-lo e use <b>Iniciar Secagem</b>. O tempo do patamar só começa a contar quando a câmara chega na temperatura.</p>
  <div style="max-width:320px"><button class="btn go" id="bGo2" style="width:100%"></button></div></section>
 <section class="page" id="pg-ia"><div class="card" id="iaBox"></div></section>
+<section class="page" id="pg-pid">
+ <div class="card"><h3 id="hPid"></h3>
+  <p class="t">Escolha quem controla o aquecedor. Em <b>PID manual</b> você ajusta os ganhos abaixo e vê o efeito ao vivo. Em <b>IA adaptativa</b> a placa calcula sozinha.</p>
+  <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn" id="mIA" style="min-height:48px;font-size:15px">IA adaptativa</button><button class="btn" id="mPID" style="min-height:48px;font-size:15px">PID manual</button></div></div>
+ <div class="main2" style="margin-top:14px"><div class="stack">
+  <div class="card"><h3>Ganhos do PID</h3>
+   <div class="kpis" style="grid-template-columns:repeat(auto-fit,minmax(150px,1fr))">
+    <div class="fld">Kp (proporcional)<input id="pKp" type="number" step="0.01" min="0" max="5" inputmode="decimal"></div>
+    <div class="fld">Ki (integral)<input id="pKi" type="number" step="0.0001" min="0" max="0.05" inputmode="decimal"></div>
+    <div class="fld">Kd (derivativo)<input id="pKd" type="number" step="1" min="0" max="2000" inputmode="decimal"></div></div>
+   <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn go" id="pApply" style="min-height:48px;font-size:15px">Aplicar</button><button class="btn" id="pDef" style="min-height:48px;font-size:15px">Valores padrão</button></div>
+   <p class="t"><b>Como ajustar:</b> sobe devagar demais → aumente Kp. Oscila em torno do alvo → reduza Kp (ou aumente um pouco Kd). Fica sempre abaixo do alvo → aumente Ki. Ultrapassa o alvo ao aquecer → reduza Ki. Mude um valor por vez e espere alguns minutos.</p></div>
+  <div class="card"><div class="chart-h"><h3 style="margin:0">Resposta ao vivo</h3><div class="leg"><span><i style="background:var(--cyan)"></i>Temperatura</span><span><i style="background:var(--orange)"></i>Setpoint</span></div></div><canvas id="c3"></canvas></div>
+ </div><div class="stack">
+  <div class="card"><h3>Ao vivo</h3><div class="kpis" style="grid-template-columns:1fr 1fr"><div class="kpi"><b id="lT">--</b><span>temperatura</span></div><div class="kpi"><b id="lS">--</b><span>alvo</span></div><div class="kpi"><b id="lE">--</b><span>erro</span></div><div class="kpi"><b id="lU">--</b><span>saída do aquecedor</span></div></div>
+   <table class="tbl"><tr><td>Parcela P</td><td id="lP">--</td></tr><tr><td>Parcela I</td><td id="lI">--</td></tr><tr><td>Parcela D</td><td id="lD">--</td></tr></table>
+   <p class="t" id="lMode"></p></div>
+  <div class="card"><h3>Autoajuste</h3><p class="t">A placa liga e desliga o aquecedor em torno do alvo, mede a oscilação e calcula Kp, Ki e Kd sozinha. Só funciona com a secagem rodando e já no patamar (temperatura atingida). A temperatura vai oscilar cerca de ±1 °C durante o teste.</p>
+   <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn go" id="tGo" style="min-height:48px;font-size:15px">Iniciar autoajuste</button><button class="btn stop" id="tStop" style="min-height:48px;font-size:15px">Cancelar</button></div>
+   <p class="t" id="tSt"></p></div>
+ </div></div></section>
 <section class="page" id="pg-diag"><div class="card"><h3 id="hDiag"></h3><table class="tbl" id="diagT"></table></div></section>
 <section class="page" id="pg-not"><div class="card"><h3 id="hNot2"></h3><div class="list" id="evAll"></div></div></section>
 <section class="page" id="pg-hist"><div class="card"><h3 id="hHist"></h3><div class="list" id="logL"></div></div></section>
@@ -243,10 +264,11 @@ cal:'<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M8 3v4M16
 const ic=(n,sw,full)=>`<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="${sw||1.8}" stroke-linecap="round" stroke-linejoin="round"${full?' style="width:100%;height:100%"':''}>${IC[n]}</svg>`;
 const COL={PLA:'#34d399',PETG:'#3b82f6',ASA:'#f59e0b',ABS:'#ef4444',TPU:'#a78bfa',Nylon:'#22d3ee'};
 function spool(c,w){return `<svg viewBox="0 0 120 120" width="${w||120}" height="${w||120}"><defs><linearGradient id="sg${c.slice(1)}" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="${c}"/><stop offset="1" stop-color="#0a1230"/></linearGradient></defs><ellipse cx="60" cy="62" rx="40" ry="46" fill="#0d1a3d" stroke="#6ea0ff" stroke-opacity=".5"/><ellipse cx="54" cy="60" rx="34" ry="42" fill="url(#sg${c.slice(1)})"/><ellipse cx="54" cy="60" rx="30" ry="38" fill="none" stroke="#fff" stroke-opacity=".18"/><ellipse cx="54" cy="60" rx="22" ry="28" fill="none" stroke="#fff" stroke-opacity=".18"/><ellipse cx="54" cy="60" rx="14" ry="18" fill="#08122e" stroke="#6ea0ff" stroke-opacity=".6"/><ellipse cx="54" cy="60" rx="5" ry="7" fill="#020617"/></svg>`}
-const NAV=[['dash','home','Dashboard'],['graf','chart','Gráficos'],['perf','layers','Perfis'],['ia','brain','Inteligência'],['diag','pulse','Diagnóstico'],['not','bell','Notificações'],['wa','chat','WhatsApp'],['hist','clock','Histórico'],['conf','gear','Configurações']];
+const NAV=[['dash','home','Dashboard'],['graf','chart','Gráficos'],['perf','layers','Perfis'],['ia','brain','Inteligência'],['pid','gear','Calibração PID'],['diag','pulse','Diagnóstico'],['not','bell','Notificações'],['wa','chat','Avisos'],['hist','clock','Histórico'],['conf','gear','Configurações']];
 const PN={PLA:'PLA',PETG:'PETG',ASA:'ASA',ABS:'ABS',TPU:'TPU',Nylon:'Nylon'};
 let S=null,H=null,PR=[],sel=2,page='dash',LOG=[],lastOk=0,hov=-1,hovCv=null,upAtRx=0,rxAt=0;
 
+const redraw=()=>['#c1','#c2','#c3'].forEach(q=>draw($(q)));
 function init(){
  $('#logo').innerHTML='<div style="width:62px;height:62px">'+ic('cube',1.4,1)+'</div>';
  $('#nav').innerHTML=NAV.map(n=>`<button data-p="${n[0]}" class="${n[0]=='dash'?'on':''}">${ic(n[1])}<span>${n[2]}</span>${n[0]=='wa'?'<i class="dot" id="waDot" style="display:none"></i>':''}${n[0]=='not'?'<i class="badge" id="nBadge"></i>':''}</button>`).join('');
@@ -272,20 +294,34 @@ function init(){
  $('#profCard').onclick=()=>go('perf');$('#allNot').onclick=e=>{e.preventDefault();go('not')};
  $('#waCard').onclick=()=>go('conf');
  $('#ov').onclick=e=>{if(e.target.id=='ov')closeM()};
- [ $('#c1'),$('#c2') ].forEach(cv=>{cv.addEventListener('pointermove',e=>{hovCv=cv;const r=cv.getBoundingClientRect();hov=e.clientX-r.left;draw(cv)});cv.addEventListener('pointerleave',()=>{hov=-1;draw(cv)})});
- addEventListener('resize',()=>{draw($('#c1'));draw($('#c2'))});
+ [ $('#c1'),$('#c2'),$('#c3') ].forEach(cv=>{cv.addEventListener('pointermove',e=>{hovCv=cv;const r=cv.getBoundingClientRect();hov=e.clientX-r.left;draw(cv)});cv.addEventListener('pointerleave',()=>{hov=-1;draw(cv)})});
+ addEventListener('resize',()=>{redraw()});
  setInterval(clock,1000);clock();
  fetch('/profiles').then(r=>r.json()).then(p=>{PR=p;if(S&&S.pid>0)sel=S.pid;buildPerf()}).catch(()=>{});
- poll();setInterval(poll,2000);loadHist();setInterval(loadHist,20000);
+ pidInit();poll();setInterval(poll,2000);loadHist();setInterval(loadHist,20000);
 }
-function theme(t){document.documentElement.dataset.theme=t;$('#thL').classList.toggle('on',t=='light');$('#thD').classList.toggle('on',t=='dark');try{localStorage.setItem('fcTheme',t)}catch(e){};draw($('#c1'));draw($('#c2'))}
+
+function pidFill(){if(!S)return;$('#pKp').value=S.pid.kp;$('#pKi').value=S.pid.ki;$('#pKd').value=S.pid.kd}
+function pidLive(){const s=S,q=s.pid,ai=s.ai.on;
+ $('#hPid').innerHTML=ic('gear')+'Calibração do PID';
+ $('#mIA').className='btn'+(ai?' go':'');$('#mPID').className='btn'+(ai?'':' go');
+ $('#lT').textContent=f1(s.t1)+'°C';$('#lS').textContent=s.sp>0?f1(s.sp)+'°C':'--';$('#lE').textContent=s.sp>0?(s.sp-s.t1).toFixed(2)+'°C':'--';$('#lU').textContent=Math.round(s.u)+'%';
+ const on=!ai&&s.sp>0&&!q.at;$('#lP').textContent=on?q.p+'%':'--';$('#lI').textContent=on?q.i+'%':'--';$('#lD').textContent=on?q.d+'%':'--';
+ $('#lMode').textContent=q.at?'Autoajuste em andamento: o PID está desligado durante o teste.':(ai?'IA adaptativa controlando: as parcelas P/I/D só aparecem em modo PID manual.':(s.sp>0?'PID manual controlando.':'Sem secagem em andamento.'));
+ $('#tSt').textContent=q.at?'Oscilando… ciclo '+q.atc+' de '+q.atn+' medido.':(q.atf?'O último autoajuste falhou. Tente de novo já no patamar.':'');
+ $('#tGo').disabled=!!q.at;$('#tStop').disabled=!q.at}
+function pidInit(){$('#mIA').onclick=()=>cmd('ai','v=1');$('#mPID').onclick=()=>cmd('ai','v=0');
+ $('#pApply').onclick=async()=>{const a=$('#pKp').value,b=$('#pKi').value,c=$('#pKd').value;if(await cmd('pid','kp='+a+'&ki='+b+'&kd='+c))pidFill()};
+ $('#pDef').onclick=async()=>{if(await cmd('pidreset'))setTimeout(pidFill,700)};
+ $('#tGo').onclick=()=>cmd('tune');$('#tStop').onclick=()=>cmd('tuneoff')}
+function theme(t){document.documentElement.dataset.theme=t;$('#thL').classList.toggle('on',t=='light');$('#thD').classList.toggle('on',t=='dark');try{localStorage.setItem('fcTheme',t)}catch(e){};redraw()}
 function clock(){const d=new Date();$('#clD').textContent=d.toLocaleDateString('pt-BR');$('#clT').textContent=d.toLocaleTimeString('pt-BR');
  if(Date.now()-lastOk>7000){$('#chOn').classList.add('off');$('#onTxt').textContent='Offline'}}
 function go(p){page=p;if(p=='wa'){page='conf'}
  document.querySelectorAll('.page').forEach(s=>s.classList.toggle('on',s.id=='pg-'+page));
  document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('on',b.dataset.p==p));
- if(page=='conf')buildConf();if(page=='ia')buildIA();if(page=='diag')buildDiag();if(page=='hist')loadLog();if(page=='perf')buildPerf();
- requestAnimationFrame(()=>{draw($('#c1'));draw($('#c2'))});scrollTo(0,0)}
+ if(page=='pid')pidFill();if(page=='conf')buildConf();if(page=='ia')buildIA();if(page=='diag')buildDiag();if(page=='hist')loadLog();if(page=='perf')buildPerf();
+ requestAnimationFrame(()=>{redraw()});scrollTo(0,0)}
 function toast(m,err){const t=$('#toast');t.textContent=m;t.className='toast on'+(err?' err':'');clearTimeout(toast.h);toast.h=setTimeout(()=>t.className='toast',2800)}
 function modal(h){$('#md').innerHTML=h;$('#ov').classList.add('on')}function closeM(){$('#ov').classList.remove('on')}
 async function cmd(a,q){try{const r=await fetch('/cmd?a='+a+(q?'&'+q:''),{headers:{'X-FC':'1'}});const j=await r.json();if(!r.ok||j.err){toast(j.err||'Erro',1);return false}toast('Ok');poll();setTimeout(loadHist,600);return true}catch(e){toast('Sem resposta da placa',1);return false}}
@@ -335,10 +371,10 @@ function render(){const s=S;
  const tOk=!s.fl&&s.t1<92&&s.t2<105;
  $('#sysList').innerHTML=row(tOk,'Temperaturas '+(tOk?'OK':'FORA DO LIMITE'))+row(s.s1&&s.s2,'Sensores '+(s.s1&&s.s2?'OK':'COM FALHA'))+row(true,s.hum!=null?'Umidade ('+(s.hsrc==1?'BME280':'AHT20')+') OK':'Umidade: sem módulo',s.hum==null)+row(s.rssi>-80,'Wi-Fi '+s.rssi+' dBm')+row(!s.stall&&!s.cut,s.stall?'Não atinge a temperatura':(s.cut?'Corte de segurança':'Sistema Estável'));
  $('#pauseT').textContent=s.pz?'Retomar':'Pausar';$('#bPause').disabled=!(s.ph>0&&s.ph<4);$('#bStop').disabled=!(s.ph>0);
- const w=$('#waCard');w.innerHTML=ic('chat',1.6)+`<div><b>${s.wa?'Alertas no WhatsApp ativos':'Receba alertas no seu WhatsApp!'}</b><span class="c">${s.wa?'Gerenciar':'Configurar'} →</span></div>`;
+ const w=$('#waCard');w.innerHTML=ic('chat',1.6)+`<div><b>${s.wa?'Avisos no celular ativos':'Receba avisos no seu celular!'}</b><span class="c">${s.wa?'Gerenciar':'Configurar'} →</span></div>`;
  $('#waDot').style.display=s.wa?'block':'none';
  if(page=='ia')buildIA();if(page=='diag')buildDiag();
- if(page=='dash'||page=='graf'){draw($('#c1'));draw($('#c2'))}}
+ pidLive();if(page=='dash'||page=='graf'||page=='pid'){redraw()}}
 function buildPerf(){const g=$('#pGrid');if(!PR.length)return;
  g.innerHTML=PR.map(p=>`<div class="card pc ${p.id==sel?'sel':''}" data-i="${p.id}"><div class="sp">${spool(COL[p.n]||'#3b82f6',84)}</div><div class="nm">${p.n}</div><ul><li>Alvo: <b>${p.t}°C</b></li><li>Rampa: ${p.r} min</li><li>Patamar: ${fd(p.h*60)}</li><li>Resfriamento: ${p.c} min</li></ul></div>`).join('');
  g.querySelectorAll('.pc').forEach(c=>c.onclick=()=>{sel=+c.dataset.i;buildPerf();if(S)render()})}
@@ -361,14 +397,23 @@ function adjModal(){if(!S||S.ph==0||S.ph>3){toast('Inicie uma secagem para ajust
   $('#aOk').onclick=async()=>{if(await cmd('adj','v='+off))closeM()}};show()}
 function moreModal(){modal(`<h3>Mais Opções</h3><p class="t">Wi-Fi é configurado pela porta USB no site de instalação.</p><div class="list"><button class="btn" style="min-height:50px;font-size:15px" onclick="closeM();go('ia')">Inteligência e aprendizado</button><button class="btn" style="min-height:50px;font-size:15px" onclick="closeM();go('diag')">Diagnóstico</button><button class="btn" style="min-height:50px;font-size:15px" onclick="closeM();go('conf')">Configurações / WhatsApp</button><button class="btn" style="min-height:50px;font-size:15px" onclick="if(confirm('Reiniciar a placa?')){cmd('reboot');closeM()}">Reiniciar placa</button><button class="btn" style="min-height:50px;font-size:15px" onclick="closeM()">Fechar</button></div>`)}
 function buildConf(){if(!S)return;const s=S;
- $('#confBox').innerHTML=`<h3>${ic('chat')}Alertas no WhatsApp</h3><p class="t">Usa o serviço gratuito <b>CallMeBot</b> (precisa de internet na placa). Ative o seu número em callmebot.com/blog/free-api-whatsapp-messages, receba a chave (apikey) e preencha abaixo. Você recebe aviso de secagem concluída, falha de sensor, corte de segurança e aquecedor sem efeito.</p>
- <div class="fld">Telefone com DDI (ex.: +5571999999999)<input id="waP" inputmode="tel" placeholder="+55..."></div><div class="fld">Chave (apikey)<input id="waK" placeholder="123456"></div>
- <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px"><button class="btn go" style="min-height:48px;font-size:15px" id="waS">Salvar</button><button class="btn" style="min-height:48px;font-size:15px" id="waT">Enviar teste</button>${s.wa?'<button class="btn stop" style="min-height:48px;font-size:15px" id="waD">Remover</button>':''}</div>
- <p class="t">${s.wa?'Ativo para o número terminado em '+s.wat+'.':'Ainda não configurado.'}</p>
- <h3 style="margin-top:22px">${ic('gear')}Geral</h3><p class="t">IP da placa: <b>${s.ip}</b> · Wi-Fi: ${s.rssi} dBm. Para trocar de rede Wi-Fi, use o site de instalação pela USB.</p>`;
- $('#waS').onclick=()=>{const p=$('#waP').value.trim(),k=$('#waK').value.trim();if(!p||!k){toast('Preencha telefone e chave',1);return}cmd('wa','phone='+encodeURIComponent(p)+'&key='+encodeURIComponent(k)).then(()=>setTimeout(buildConf,900))};
- $('#waT').onclick=()=>cmd('watest');if($('#waD'))$('#waD').onclick=()=>cmd('wadel').then(()=>setTimeout(buildConf,900))}
-async function loadHist(){try{const r=await fetch('/history',{cache:'no-store'});H=await r.json();draw($('#c1'));draw($('#c2'))}catch(e){}}
+ const INF={1:['WhatsApp (CallMeBot)','Telefone com DDI (ex.: +5571999999999)','Chave (apikey)','Serviço gratuito e às vezes lento. Ative seu número em callmebot.com/blog/free-api-whatsapp-messages e receba a chave no WhatsApp.'],
+ 2:['Telegram (recomendado)','Chat ID (número)','Token do bot','Instantâneo e confiável. No Telegram: fale com @BotFather, envie /newbot e copie o token. Depois mande uma mensagem qualquer ao seu bot e abra api.telegram.org/bot SEU_TOKEN /getUpdates (sem espaços) para ver o "chat":{"id":NÚMERO}.'],
+ 3:['ntfy (mais simples)','Nome do tópico (invente um bem difícil)','',"Sem conta e sem chave. Instale o app ntfy (Android/iPhone), toque em + e assine o mesmo tópico que escrever aqui. Quem souber o nome do tópico lê os avisos, então use algo aleatório, ex.: secadora-k8f3q9x2."]};
+ let md=s.wm||3;
+ const draw=()=>{const f=INF[md];
+  $('#confBox').innerHTML=`<h3>${ic('bell')}Avisos no celular</h3><p class="t">A placa envia aviso de secagem concluída, falha de sensor, corte de segurança e aquecedor sem efeito. Precisa de internet na placa.</p>
+  <div class="fld">Serviço<div style="display:flex;gap:8px;flex-wrap:wrap">${[3,2,1].map(k=>`<button class="btn ${md==k?'go':''}" style="min-height:44px;font-size:14px;padding:8px 14px" data-m="${k}">${INF[k][0]}</button>`).join('')}</div></div>
+  <p class="t">${f[3]}</p>
+  <div class="fld">${f[1]}<input id="waP" autocomplete="off"></div>${md!=3?`<div class="fld">${f[2]}<input id="waK" autocomplete="off"></div>`:''}
+  <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px"><button class="btn go" style="min-height:48px;font-size:15px" id="waS">Salvar</button><button class="btn" style="min-height:48px;font-size:15px" id="waT">Enviar teste</button>${s.wa?'<button class="btn stop" style="min-height:48px;font-size:15px" id="waD">Remover</button>':''}</div>
+  <p class="t">${s.wa?'Ativo ('+INF[s.wm||1][0]+') · final '+s.wat+'.':'Ainda não configurado.'}</p>
+  <h3 style="margin-top:22px">${ic('gear')}Geral</h3><p class="t">IP da placa: <b>${s.ip}</b> · Wi-Fi: ${s.rssi} dBm. Para trocar de rede Wi-Fi, use o site de instalação pela USB.</p>`;
+  document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>{md=+b.dataset.m;draw()});
+  $('#waS').onclick=()=>{const p=$('#waP').value.trim(),k=md==3?'':$('#waK').value.trim();if(!p||(md!=3&&!k)){toast('Preencha os campos',1);return}cmd('wa','mode='+md+'&phone='+encodeURIComponent(p)+'&key='+encodeURIComponent(k)).then(()=>setTimeout(()=>{poll().then(draw)},900))};
+  $('#waT').onclick=()=>cmd('watest');if($('#waD'))$('#waD').onclick=()=>cmd('wadel').then(()=>setTimeout(()=>{poll().then(draw)},900))};
+ draw()}
+async function loadHist(){try{const r=await fetch('/history',{cache:'no-store'});H=await r.json();redraw()}catch(e){}}
 function draw(cv){if(!cv||!cv.offsetParent)return;const dpr=devicePixelRatio||1,w=cv.clientWidth,h=cv.clientHeight;if(!w||!h)return;
  if(cv.width!=Math.round(w*dpr)||cv.height!=Math.round(h*dpr)){cv.width=Math.round(w*dpr);cv.height=Math.round(h*dpr)}
  const g=cv.getContext('2d');g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,w,h);
